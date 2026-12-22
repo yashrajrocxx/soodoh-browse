@@ -3,6 +3,9 @@ package com.soodoh.browse.engine
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import com.cefrium.Cefrium
 import com.cefrium.CefriumBrowser
 import com.cefrium.CefriumProfile
@@ -10,6 +13,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.io.File
 import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
@@ -28,7 +32,8 @@ data class EngineDiagnostics(
 /**
  * Pure Cefrium Chromium engine manager.
  * Handles pre-init flag tuning, Chromium CommandLine injection, lazy initialization,
- * LRU browser hibernation, idle renderer reaping, clear browsing data, and live preferences.
+ * LRU + idle-timeout browser hibernation, idle renderer reaping, clear browsing data,
+ * and live preferences.
  */
 object SoodohEngine {
     @Volatile
@@ -39,10 +44,15 @@ object SoodohEngine {
     @Volatile
     var defaultTabDelegate: SoodohTabDelegate? = null
 
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /** Single shared IO scope for background engine work (ad rules, download staging, cleanup). */
+    internal val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val liveSessions: MutableSet<SoodohTabSession> =
         Collections.newSetFromMap(WeakHashMap())
     private val lruBrowsers = ArrayDeque<WeakReference<SoodohTabSession>>()
+
+    private val idleSweepRunnable = Runnable { hibernateIdleTabs() }
 
     @Volatile
     private var flagsApplied = false
@@ -55,6 +65,9 @@ object SoodohEngine {
 
     @Volatile
     private var adRulesRequested = false
+
+    @Volatile
+    private var stagedCleanupScheduled = false
 
     @Volatile
     var activeSession: WeakReference<SoodohTabSession>? = null
@@ -136,7 +149,8 @@ object SoodohEngine {
 
     /**
      * Lazily initializes Chromium on first tab attach, applies Chromium CommandLine + DNS & WebRTC
-     * flags, and asynchronously loads EasyList + YouTube ad-block rules on [Dispatchers.IO].
+     * flags, asynchronously loads EasyList + YouTube ad-block rules, and sweeps any orphaned
+     * download staging files from previous crashes.
      */
     fun ensureInitialized(context: Context) {
         val appCtx = context.applicationContext
@@ -157,6 +171,18 @@ object SoodohEngine {
                         CefriumProfile.getDefault().setWebRtcIpHandlingPolicy(cfg.webRtcIpPolicy)
                     }
                     postInitConfigured = true
+                }
+            }
+        }
+
+        if (!stagedCleanupScheduled) {
+            stagedCleanupScheduled = true
+            ioScope.launch {
+                runCatching {
+                    val stageDir = File(appCtx.cacheDir, "dl_stage")
+                    if (stageDir.isDirectory) {
+                        stageDir.listFiles()?.forEach { it.delete() }
+                    }
                 }
             }
         }
@@ -251,11 +277,17 @@ object SoodohEngine {
     }
 
     internal fun markActive(session: SoodohTabSession) {
+        val prev = activeSession?.get()
+        if (prev != null && prev !== session && prev.hasLiveBrowser()) {
+            prev.markBackgrounded()
+        }
+        session.markForegrounded()
         activeSession = WeakReference(session)
         synchronized(lruBrowsers) {
             lruBrowsers.removeAll { it.get() == null || it.get() === session }
             lruBrowsers.addLast(WeakReference(session))
         }
+        scheduleIdleHibernationSweep()
     }
 
     internal fun evictIfNeeded(keep: SoodohTabSession) {
@@ -274,9 +306,69 @@ object SoodohEngine {
         }
     }
 
+    /**
+     * Schedules a single timer for the earliest background tab that will cross
+     * [SoodohPreferences.tabHibernationTimeout]. Runs zero timers when no background tabs are live.
+     */
+    fun scheduleIdleHibernationSweep() {
+        mainHandler.removeCallbacks(idleSweepRunnable)
+        val timeoutMs = SoodohPreferences.tabHibernationTimeout.value.durationMs
+        val keep = activeSession?.get()
+        val now = SystemClock.elapsedRealtime()
+        var nextDelayMs = Long.MAX_VALUE
+
+        synchronized(lruBrowsers) {
+            lruBrowsers.forEach { ref ->
+                val s = ref.get() ?: return@forEach
+                if (s !== keep && s.hasLiveBrowser() && s.lastBackgroundedAtMs > 0L) {
+                    val remaining = (s.lastBackgroundedAtMs + timeoutMs) - now
+                    if (remaining < nextDelayMs) nextDelayMs = remaining
+                }
+            }
+        }
+
+        if (nextDelayMs != Long.MAX_VALUE) {
+            mainHandler.postDelayed(idleSweepRunnable, nextDelayMs.coerceAtLeast(0L))
+        }
+    }
+
+    /**
+     * Hibernates all non-active, non-audio background tabs that have been idle longer than
+     * [SoodohPreferences.tabHibernationTimeout], then reaps unused renderer processes.
+     */
+    fun hibernateIdleTabs() {
+        val timeoutMs = SoodohPreferences.tabHibernationTimeout.value.durationMs
+        val keep = activeSession?.get()
+        val now = SystemClock.elapsedRealtime()
+        val toHibernate = mutableListOf<SoodohTabSession>()
+
+        synchronized(lruBrowsers) {
+            val it = lruBrowsers.iterator()
+            while (it.hasNext()) {
+                val s = it.next().get()
+                if (s == null || !s.hasLiveBrowser()) {
+                    it.remove()
+                } else if (s !== keep && s.lastBackgroundedAtMs > 0L && (now - s.lastBackgroundedAtMs) >= timeoutMs) {
+                    toHibernate.add(s)
+                    it.remove()
+                }
+            }
+        }
+
+        if (toHibernate.isNotEmpty()) {
+            toHibernate.forEach { it.hibernate() }
+            reapIdleRenderers()
+        }
+        scheduleIdleHibernationSweep()
+    }
+
     fun trimMemory(level: Int) {
         @Suppress("DEPRECATION")
-        val isPressure = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+        val isCritical = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+        @Suppress("DEPRECATION")
+        val isPressure = isCritical ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
             level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
         if (!isPressure) return
 
@@ -295,7 +387,11 @@ object SoodohEngine {
             }
         }
         toHibernate.forEach { it.hibernate() }
+        if (isCritical) {
+            clearAllCaches()
+        }
         reapIdleRenderers()
+        scheduleIdleHibernationSweep()
     }
 
     fun reapIdleRenderers() {

@@ -7,6 +7,23 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+enum class TabHibernationTimeout(
+    val key: String,
+    val label: String,
+    val durationMs: Long,
+) {
+    FIVE_MINUTES("5m", "5 minutes", 5L * 60L * 1000L),
+    TEN_MINUTES("10m", "10 minutes", 10L * 60L * 1000L),
+    TWENTY_MINUTES("20m", "20 minutes", 20L * 60L * 1000L),
+    ONE_DAY("1d", "1 day", 24L * 60L * 60L * 1000L),
+    SEVEN_DAYS("7d", "7 days", 7L * 24L * 60L * 60L * 1000L);
+
+    companion object {
+        fun fromKey(key: String?): TabHibernationTimeout =
+            entries.firstOrNull { it.key == key } ?: TEN_MINUTES
+    }
+}
+
 /**
  * Device-local engine preferences for Soodoh Browser.
  * Dark mode for websites inherits the system `prefers-color-scheme` when unset (`null`).
@@ -16,6 +33,7 @@ object SoodohPreferences {
     private const val KEY_AD_BLOCK = "ad_block_enabled"
     private const val KEY_DARK_MODE_WEB = "dark_mode_websites"
     private const val KEY_DESKTOP_DEFAULT = "desktop_site_default"
+    private const val KEY_TAB_HIBERNATION_TIMEOUT = "tab_hibernation_timeout"
 
     @Volatile
     private var prefs: SharedPreferences? = null
@@ -30,6 +48,9 @@ object SoodohPreferences {
     private val _desktopSiteDefault = MutableStateFlow(false)
     val desktopSiteDefault: StateFlow<Boolean> = _desktopSiteDefault.asStateFlow()
 
+    private val _tabHibernationTimeout = MutableStateFlow(TabHibernationTimeout.TEN_MINUTES)
+    val tabHibernationTimeout: StateFlow<TabHibernationTimeout> = _tabHibernationTimeout.asStateFlow()
+
     fun init(context: Context) {
         if (prefs != null) return
         synchronized(this) {
@@ -43,6 +64,8 @@ object SoodohPreferences {
                 null
             }
             _desktopSiteDefault.value = sp.getBoolean(KEY_DESKTOP_DEFAULT, false)
+            _tabHibernationTimeout.value =
+                TabHibernationTimeout.fromKey(sp.getString(KEY_TAB_HIBERNATION_TIMEOUT, null))
         }
     }
 
@@ -76,5 +99,12 @@ object SoodohPreferences {
         prefs?.edit()?.putBoolean(KEY_DESKTOP_DEFAULT, enabled)?.apply()
         _desktopSiteDefault.value = enabled
         SoodohEngine.applyGlobalDesktopMode(enabled)
+    }
+
+    fun setTabHibernationTimeout(context: Context, timeout: TabHibernationTimeout) {
+        init(context)
+        prefs?.edit()?.putString(KEY_TAB_HIBERNATION_TIMEOUT, timeout.key)?.apply()
+        _tabHibernationTimeout.value = timeout
+        SoodohEngine.scheduleIdleHibernationSweep()
     }
 }

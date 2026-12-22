@@ -19,7 +19,11 @@ class SoodohEngineView @JvmOverloads constructor(
     private var attachedSession: SoodohTabSession? = null
 
     fun attach(session: SoodohTabSession) {
-        val sameSession = attachedSession === session && session.hasLiveBrowser()
+        val prev = attachedSession
+        if (prev != null && prev !== session) {
+            prev.markBackgrounded()
+        }
+        val sameSession = prev === session && session.hasLiveBrowser()
         attachedSession = session
         SoodohEngine.markActive(session)
 
@@ -40,14 +44,18 @@ class SoodohEngineView @JvmOverloads constructor(
     }
 
     fun detach() {
-        attachedSession?.browser?.let { b ->
-            b.setPageVisible(false)
-            if (!runCatching { b.isPlayingAudio }.getOrDefault(false)) {
-                b.suspendMedia()
+        attachedSession?.let { session ->
+            session.markBackgrounded()
+            session.browser?.let { b ->
+                b.setPageVisible(false)
+                if (!runCatching { b.isPlayingAudio }.getOrDefault(false)) {
+                    b.suspendMedia()
+                }
             }
         }
         attachedSession = null
         removeAllViews()
+        SoodohEngine.scheduleIdleHibernationSweep()
     }
 
     private tailrec fun findActivity(ctx: Context?): Activity? = when (ctx) {

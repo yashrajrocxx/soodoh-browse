@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import android.webkit.ValueCallback
@@ -25,9 +26,6 @@ import com.cefrium.CefriumNavigationClient
 import com.cefrium.CefriumNavigationRequest
 import com.cefrium.CefriumPermissionRequest
 import com.cefrium.CefriumRendererTerminationStatus
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -61,18 +59,25 @@ data class TabSnapshot(
  * Pure Chromium tab session backed by [CefriumBrowser].
  * Lazily allocates the native browser on first attach, queues navigation made beforehand,
  * resolves external app intents, saves downloads into the public Downloads directory,
- * and supports lossless hibernation/restore to keep RAM minimal.
+ * auto-recovers from renderer OOM/crashes, and supports lossless hibernation/restore.
  */
 class SoodohTabSession(
     val isPrivate: Boolean = false,
     @Volatile var delegate: SoodohTabDelegate? = null,
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     internal var browser: CefriumBrowser? = null
         private set
 
+    @Volatile
+    internal var lastBackgroundedAtMs: Long = 0L
+        private set
+
+    @Volatile
+    private var isForeground: Boolean = false
+
+    private var lastAutoRecoveryAtMs: Long = 0L
     private var attachedActivity: WeakReference<Activity>? = null
     private var pendingUrl: String? = null
     private var pendingHeaders: Map<String, String>? = null
@@ -96,6 +101,18 @@ class SoodohTabSession(
     }
 
     private fun activeDelegate(): SoodohTabDelegate? = delegate ?: SoodohEngine.defaultTabDelegate
+
+    internal fun markForegrounded() {
+        isForeground = true
+        lastBackgroundedAtMs = 0L
+    }
+
+    internal fun markBackgrounded() {
+        isForeground = false
+        if (lastBackgroundedAtMs == 0L) {
+            lastBackgroundedAtMs = SystemClock.elapsedRealtime()
+        }
+    }
 
     private fun runOnMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -260,8 +277,23 @@ class SoodohTabSession(
                     status: CefriumRendererTerminationStatus,
                     errorCode: Int,
                 ) {
-                    _state.update {
-                        it.copy(isLoading = false, lastError = "Renderer terminated: $status ($errorCode)")
+                    if (!isForeground) {
+                        // Background tab renderer was reaped (e.g. Android OOM killer):
+                        // hibernate cleanly so it restores automatically when focused.
+                        hibernate()
+                        SoodohEngine.reapIdleRenderers()
+                        return
+                    }
+
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastAutoRecoveryAtMs > CRASH_RECOVERY_COOLDOWN_MS) {
+                        lastAutoRecoveryAtMs = now
+                        _state.update { it.copy(isLoading = true, lastError = null) }
+                        runOnMain { browser.reload() }
+                    } else {
+                        _state.update {
+                            it.copy(isLoading = false, lastError = "Renderer terminated: $status ($errorCode)")
+                        }
                     }
                 }
             },
@@ -335,6 +367,7 @@ class SoodohTabSession(
             },
         )
 
+        @Suppress("DEPRECATION")
         b.setSslErrorHandler { url, errorCode, callback ->
             val d = activeDelegate()
             if (d != null) {
@@ -344,6 +377,7 @@ class SoodohTabSession(
             }
         }
 
+        @Suppress("DEPRECATION")
         b.setOnContextMenuListener { linkUrl, srcUrl ->
             activeDelegate()?.let { d ->
                 runOnMain { d.onContextMenu(this@SoodohTabSession, linkUrl, srcUrl) }
@@ -398,7 +432,7 @@ class SoodohTabSession(
 
                     if (stagedName != null && act != null) {
                         val appCtx = act.applicationContext
-                        ioScope.launch {
+                        SoodohEngine.ioScope.launch {
                             val published = moveStagedFileToPublicDownloads(appCtx, File(fullPath), stagedName)
                             runOnMain {
                                 val d = activeDelegate()
@@ -566,6 +600,7 @@ class SoodohTabSession(
 
     fun clearCache() = runOnMain { browser?.clearCache() }
 
+    @Suppress("DEPRECATION")
     fun clearCookies(url: String = _state.value.url, cookieName: String = "") {
         if (url.isBlank()) return
         runOnMain {
@@ -642,6 +677,7 @@ class SoodohTabSession(
             val url = runCatching { b.url }.getOrNull()?.takeIf { it.isNotBlank() }
                 ?: _state.value.url.takeIf { it.isNotBlank() }
             pendingRestore = TabSnapshot(url, bytes)
+            lastBackgroundedAtMs = 0L
             _state.update { it.copy(url = url ?: it.url, isHibernated = true, isLoading = false) }
             runCatching {
                 b.setPageVisible(false)
@@ -667,10 +703,14 @@ class SoodohTabSession(
         runOnMain {
             runCatching { browser?.close() }
             browser = null
+            lastBackgroundedAtMs = 0L
+            isForeground = false
         }
     }
 
     companion object {
+        private const val CRASH_RECOVERY_COOLDOWN_MS = 10_000L
+
         private val INTERNAL_WEB_SCHEMES = setOf(
             "http",
             "https",
