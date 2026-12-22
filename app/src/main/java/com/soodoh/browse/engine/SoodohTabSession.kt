@@ -1,11 +1,17 @@
 package com.soodoh.browse.engine
 
 import android.app.Activity
+import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.media.MediaScannerConnection
+import android.net.Uri
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
+import android.webkit.MimeTypeMap
 import android.webkit.ValueCallback
 import android.widget.Toast
 import com.cefrium.CefriumBrowser
@@ -19,12 +25,17 @@ import com.cefrium.CefriumNavigationClient
 import com.cefrium.CefriumNavigationRequest
 import com.cefrium.CefriumPermissionRequest
 import com.cefrium.CefriumRendererTerminationStatus
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import java.io.File
 import java.lang.ref.WeakReference
+import java.util.concurrent.ConcurrentHashMap
 
 data class TabState(
     val url: String = "",
@@ -49,12 +60,15 @@ data class TabSnapshot(
 /**
  * Pure Chromium tab session backed by [CefriumBrowser].
  * Lazily allocates the native browser on first attach, queues navigation made beforehand,
+ * resolves external app intents, saves downloads into the public Downloads directory,
  * and supports lossless hibernation/restore to keep RAM minimal.
  */
 class SoodohTabSession(
     val isPrivate: Boolean = false,
+    @Volatile var delegate: SoodohTabDelegate? = null,
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     internal var browser: CefriumBrowser? = null
         private set
@@ -65,6 +79,9 @@ class SoodohTabSession(
     private var pendingHtml: Triple<String, String, String>? = null
     private var pendingRestore: TabSnapshot? = null
     private var lastFindText: String = ""
+
+    /** Tracks staged temp download paths that must be moved into MediaStore.Downloads on completion. */
+    private val stagedDownloads = ConcurrentHashMap<String, String>()
 
     private val _state = MutableStateFlow(
         TabState(
@@ -77,6 +94,8 @@ class SoodohTabSession(
     init {
         SoodohEngine.trackSession(this)
     }
+
+    private fun activeDelegate(): SoodohTabDelegate? = delegate ?: SoodohEngine.defaultTabDelegate
 
     private fun runOnMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -157,16 +176,55 @@ class SoodohTabSession(
         return b
     }
 
+    private fun handleExternalIntent(browser: CefriumBrowser, url: String): Boolean {
+        val scheme = Uri.parse(url).scheme?.lowercase() ?: return false
+        if (scheme in INTERNAL_WEB_SCHEMES) return false
+
+        val activity = attachedActivity?.get() ?: return false
+        if (scheme == "intent") {
+            val intent = runCatching { Intent.parseUri(url, Intent.URI_INTENT_SCHEME) }.getOrNull()
+                ?: return false
+            intent.addCategory(Intent.CATEGORY_BROWSABLE)
+            intent.component = null
+            intent.selector = null
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+            val launched = runCatching { activity.startActivity(intent); true }.getOrDefault(false)
+            if (launched) return true
+
+            val fallbackUrl = intent.getStringExtra("browser_fallback_url")
+            if (!fallbackUrl.isNullOrBlank()) {
+                runOnMain { browser.loadUrl(fallbackUrl) }
+                return true
+            }
+            return true
+        }
+
+        val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching { activity.startActivity(viewIntent); true }.getOrDefault(false)
+    }
+
     private fun wireClients(b: CefriumBrowser) {
         b.setNavigationClient(
             object : CefriumNavigationClient {
                 override fun onBeforeNavigate(
                     browser: CefriumBrowser,
                     request: CefriumNavigationRequest,
-                ): Boolean = false
+                ): Boolean {
+                    if (!request.isForMainFrame) return false
+                    return handleExternalIntent(browser, request.url)
+                }
 
                 override fun onUrlChanged(browser: CefriumBrowser, url: String) {
-                    _state.update { it.copy(url = url, blockedCount = runCatching { browser.blockedCount }.getOrDefault(it.blockedCount)) }
+                    _state.update {
+                        it.copy(
+                            url = url,
+                            blockedCount = runCatching { browser.blockedCount }.getOrDefault(it.blockedCount),
+                        )
+                    }
                 }
 
                 override fun onLoadStart(browser: CefriumBrowser, url: String) {
@@ -202,7 +260,9 @@ class SoodohTabSession(
                     status: CefriumRendererTerminationStatus,
                     errorCode: Int,
                 ) {
-                    _state.update { it.copy(isLoading = false, lastError = "Renderer terminated: $status ($errorCode)") }
+                    _state.update {
+                        it.copy(isLoading = false, lastError = "Renderer terminated: $status ($errorCode)")
+                    }
                 }
             },
         )
@@ -227,7 +287,12 @@ class SoodohTabSession(
                     browser: CefriumBrowser,
                     request: CefriumPermissionRequest,
                 ) {
-                    request.grant()
+                    val d = activeDelegate()
+                    if (d != null) {
+                        runOnMain { d.onPermissionRequest(this@SoodohTabSession, request) }
+                    } else {
+                        request.deny()
+                    }
                 }
 
                 override fun onShowFileChooser(
@@ -243,7 +308,14 @@ class SoodohTabSession(
                     defaultPrompt: String,
                     callback: CefriumBrowser.JsDialogCallback,
                 ): Boolean {
-                    callback.continueDialog(true, defaultPrompt)
+                    val d = activeDelegate()
+                    if (d != null) {
+                        runOnMain {
+                            d.onJsDialog(this@SoodohTabSession, type, message, defaultPrompt, callback)
+                        }
+                    } else {
+                        callback.continueDialog(false, "")
+                    }
                     return true
                 }
 
@@ -253,13 +325,30 @@ class SoodohTabSession(
                     targetUrl: String,
                     userGesture: Boolean,
                 ): Boolean {
-                    if (targetUrl.isNotBlank()) {
+                    if (targetUrl.isBlank()) return true
+                    val handled = activeDelegate()?.onCreateWindow(this@SoodohTabSession, targetUrl, userGesture) == true
+                    if (!handled) {
                         runOnMain { b.loadUrl(targetUrl) }
                     }
                     return true
                 }
             },
         )
+
+        b.setSslErrorHandler { url, errorCode, callback ->
+            val d = activeDelegate()
+            if (d != null) {
+                runOnMain { d.onSslError(this@SoodohTabSession, url, errorCode, callback) }
+            } else {
+                callback.cancel()
+            }
+        }
+
+        b.setOnContextMenuListener { linkUrl, srcUrl ->
+            activeDelegate()?.let { d ->
+                runOnMain { d.onContextMenu(this@SoodohTabSession, linkUrl, srcUrl) }
+            }
+        }
 
         b.setDownloadClient(
             object : CefriumDownloadClient {
@@ -269,35 +358,133 @@ class SoodohTabSession(
                     callback: CefriumBrowser.BeforeDownloadCallback,
                 ) {
                     val act = attachedActivity?.get()
-                    val baseDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                        .takeIf { it.exists() || it.mkdirs() }
-                        ?: act?.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-                        ?: act?.filesDir
-                    if (baseDir == null) {
-                        callback.cancel()
-                        return
+                    val safeName = sanitizeFileName(
+                        item.suggestedName?.takeIf { it.isNotBlank() }
+                            ?: "download_${System.currentTimeMillis()}",
+                    )
+
+                    val publicDownloads =
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    val directWritable =
+                        (publicDownloads.exists() || publicDownloads.mkdirs()) && publicDownloads.canWrite()
+
+                    val dest = if (directWritable) {
+                        uniqueFile(publicDownloads, safeName)
+                    } else {
+                        // Stage only during transfer, then move straight into MediaStore.Downloads
+                        // (public /sdcard/Download) and delete temp file on completion.
+                        val stageDir = File(act?.cacheDir ?: return callback.cancel(), "dl_stage").apply { mkdirs() }
+                        val staged = uniqueFile(stageDir, safeName)
+                        stagedDownloads[staged.absolutePath] = safeName
+                        staged
                     }
-                    val safeName = item.suggestedName?.takeIf { it.isNotBlank() }
-                        ?: "download_${System.currentTimeMillis()}"
-                    val dest = File(baseDir, safeName)
+
                     callback.allow(dest.absolutePath)
                     runOnMain {
-                        act?.let { Toast.makeText(it, "Downloading $safeName", Toast.LENGTH_SHORT).show() }
+                        val d = activeDelegate()
+                        if (d != null) {
+                            d.onDownloadEvent(this@SoodohTabSession, DownloadEvent.Started(safeName, item.url))
+                        } else {
+                            act?.let { Toast.makeText(it, "Downloading $safeName", Toast.LENGTH_SHORT).show() }
+                        }
                     }
                 }
 
                 override fun onDownloadUpdated(browser: CefriumBrowser, item: CefriumBrowser.DownloadItem) {
-                    if (item.isComplete) {
-                        val name = item.suggestedName ?: File(item.fullPath ?: "").name
+                    if (!item.isComplete) return
+                    val act = attachedActivity?.get()
+                    val fullPath = item.fullPath ?: return
+                    val stagedName = stagedDownloads.remove(fullPath)
+
+                    if (stagedName != null && act != null) {
+                        val appCtx = act.applicationContext
+                        ioScope.launch {
+                            val published = moveStagedFileToPublicDownloads(appCtx, File(fullPath), stagedName)
+                            runOnMain {
+                                val d = activeDelegate()
+                                if (published != null) {
+                                    if (d != null) {
+                                        d.onDownloadEvent(
+                                            this@SoodohTabSession,
+                                            DownloadEvent.Completed(stagedName, published),
+                                        )
+                                    } else {
+                                        attachedActivity?.get()?.let {
+                                            Toast.makeText(it, "Downloaded $stagedName", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                } else {
+                                    d?.onDownloadEvent(
+                                        this@SoodohTabSession,
+                                        DownloadEvent.Failed(stagedName, "Could not save to Downloads"),
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        val fileName = item.suggestedName ?: File(fullPath).name
+                        act?.applicationContext?.let { ctx ->
+                            MediaScannerConnection.scanFile(ctx, arrayOf(fullPath), null, null)
+                        }
                         runOnMain {
-                            attachedActivity?.get()?.let {
-                                Toast.makeText(it, "Downloaded $name", Toast.LENGTH_SHORT).show()
+                            val d = activeDelegate()
+                            if (d != null) {
+                                d.onDownloadEvent(this@SoodohTabSession, DownloadEvent.Completed(fileName, fullPath))
+                            } else {
+                                act?.let { Toast.makeText(it, "Downloaded $fileName", Toast.LENGTH_SHORT).show() }
                             }
                         }
                     }
                 }
             },
         )
+    }
+
+    private fun moveStagedFileToPublicDownloads(
+        context: Context,
+        stagedFile: File,
+        displayName: String,
+    ): String? {
+        if (!stagedFile.exists()) return null
+        val ext = displayName.substringAfterLast('.', "").lowercase()
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, displayName)
+            put(MediaStore.Downloads.MIME_TYPE, mime)
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+        return runCatching {
+            resolver.openOutputStream(uri)?.use { out ->
+                stagedFile.inputStream().use { input -> input.copyTo(out) }
+            } ?: error("Failed to open MediaStore output stream")
+            val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+            resolver.update(uri, done, null, null)
+            stagedFile.delete()
+            uri.toString()
+        }.onFailure {
+            runCatching { resolver.delete(uri, null, null) }
+            stagedFile.delete()
+        }.getOrNull()
+    }
+
+    private fun sanitizeFileName(raw: String): String =
+        raw.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifEmpty { "download_${System.currentTimeMillis()}" }
+
+    private fun uniqueFile(dir: File, fileName: String): File {
+        var candidate = File(dir, fileName)
+        if (!candidate.exists()) return candidate
+        val base = fileName.substringBeforeLast('.', fileName)
+        val ext = fileName.substringAfterLast('.', "")
+        var index = 1
+        while (candidate.exists()) {
+            val nextName = if (ext.isNotEmpty() && base != fileName) "$base ($index).$ext" else "$base ($index)"
+            candidate = File(dir, nextName)
+            index++
+        }
+        return candidate
     }
 
     fun loadUrl(url: String, headers: Map<String, String>? = null) {
@@ -375,6 +562,16 @@ class SoodohTabSession(
     fun clearFind() {
         lastFindText = ""
         runOnMain { browser?.stopFinding(true) }
+    }
+
+    fun clearCache() = runOnMain { browser?.clearCache() }
+
+    fun clearCookies(url: String = _state.value.url, cookieName: String = "") {
+        if (url.isBlank()) return
+        runOnMain {
+            browser?.deleteCookies(url, cookieName)
+            browser?.flushCookies()
+        }
     }
 
     fun exitFullscreen() = runOnMain { browser?.exitFullscreen() }
@@ -474,6 +671,19 @@ class SoodohTabSession(
     }
 
     companion object {
+        private val INTERNAL_WEB_SCHEMES = setOf(
+            "http",
+            "https",
+            "about",
+            "data",
+            "blob",
+            "file",
+            "javascript",
+            "chrome",
+            "devtools",
+            "view-source",
+        )
+
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
     }

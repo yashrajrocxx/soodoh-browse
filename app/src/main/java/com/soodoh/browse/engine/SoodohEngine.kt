@@ -13,6 +13,7 @@ import kotlinx.coroutines.launch
 import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 data class EngineDiagnostics(
     val cefriumVersion: String,
@@ -27,12 +28,16 @@ data class EngineDiagnostics(
 /**
  * Pure Cefrium Chromium engine manager.
  * Handles pre-init flag tuning, Chromium CommandLine injection, lazy initialization,
- * LRU browser hibernation, idle renderer reaping, and global live preference propagation.
+ * LRU browser hibernation, idle renderer reaping, clear browsing data, and live preferences.
  */
 object SoodohEngine {
     @Volatile
     var config: SoodohEngineConfig = SoodohEngineConfig()
         private set
+
+    /** Optional global fallback delegate for tab events (permissions, dialogs, SSL, downloads). */
+    @Volatile
+    var defaultTabDelegate: SoodohTabDelegate? = null
 
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val liveSessions: MutableSet<SoodohTabSession> =
@@ -165,8 +170,10 @@ object SoodohEngine {
         }
     }
 
-    fun createSession(private: Boolean = false): SoodohTabSession =
-        SoodohTabSession(isPrivate = private)
+    fun createSession(
+        private: Boolean = false,
+        delegate: SoodohTabDelegate? = null,
+    ): SoodohTabSession = SoodohTabSession(isPrivate = private, delegate = delegate)
 
     fun profileFor(private: Boolean): CefriumProfile =
         if (private) CefriumProfile.incognito() else CefriumProfile.getDefault()
@@ -174,6 +181,69 @@ object SoodohEngine {
     fun preconnect(url: String) {
         if (!Cefrium.isInitialized() || url.isBlank()) return
         runCatching { CefriumProfile.getDefault().preconnect(url) }
+    }
+
+    /** Clears all cookies for the default or incognito profile and flushes cookie storage. */
+    fun clearAllCookies(private: Boolean = false, onComplete: ((Int) -> Unit)? = null) {
+        if (!Cefrium.isInitialized()) {
+            onComplete?.invoke(0)
+            return
+        }
+        runCatching {
+            val cm = profileFor(private).cookieManager
+            cm.removeAllCookies { removed ->
+                cm.flush { onComplete?.invoke(removed) }
+            }
+        }.onFailure { onComplete?.invoke(0) }
+    }
+
+    /** Clears stored site data (localStorage, IndexedDB, Cache API, etc.) for a specific origin. */
+    fun clearSiteData(origin: String, private: Boolean = false, onComplete: (() -> Unit)? = null) {
+        if (!Cefrium.isInitialized() || origin.isBlank()) {
+            onComplete?.invoke()
+            return
+        }
+        runCatching {
+            profileFor(private).clearSiteData(origin) { onComplete?.invoke() }
+        }.onFailure { onComplete?.invoke() }
+    }
+
+    /** Clears the HTTP cache across all live browser sessions. */
+    fun clearAllCaches() {
+        synchronized(liveSessions) { liveSessions.toList() }.forEach { it.clearCache() }
+    }
+
+    /**
+     * Clears cookies, HTTP cache, and all origin site data for the given profile.
+     */
+    fun clearAllBrowsingData(private: Boolean = false, onComplete: (() -> Unit)? = null) {
+        if (!Cefrium.isInitialized()) {
+            onComplete?.invoke()
+            return
+        }
+        clearAllCaches()
+        val profile = profileFor(private)
+        clearAllCookies(private) {
+            runCatching {
+                profile.listSiteData { sites ->
+                    if (sites.isNullOrEmpty()) {
+                        onComplete?.invoke()
+                        return@listSiteData
+                    }
+                    val remaining = AtomicInteger(sites.size)
+                    sites.forEach { siteData ->
+                        val origin = siteData.site
+                        if (origin.isNullOrBlank()) {
+                            if (remaining.decrementAndGet() == 0) onComplete?.invoke()
+                        } else {
+                            profile.clearSiteData(origin) {
+                                if (remaining.decrementAndGet() == 0) onComplete?.invoke()
+                            }
+                        }
+                    }
+                }
+            }.onFailure { onComplete?.invoke() }
+        }
     }
 
     internal fun trackSession(session: SoodohTabSession) {
