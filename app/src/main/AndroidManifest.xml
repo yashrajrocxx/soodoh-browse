@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -7,12 +8,14 @@
     <application
         android:name=".SoodohApplication"
         android:allowBackup="false"
+        android:appComponentFactory="com.cefrium.CefriumAppComponentFactory"
         android:hardwareAccelerated="true"
         android:icon="@mipmap/soodoh_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/soodoh_launcher_round"
         android:supportsRtl="true"
-        android:theme="@style/Theme.Soodoh.EngineShell">
+        android:theme="@style/Theme.Soodoh.EngineShell"
+        tools:replace="android:appComponentFactory">
 
         <activity
             android:name=".EngineShellActivity"

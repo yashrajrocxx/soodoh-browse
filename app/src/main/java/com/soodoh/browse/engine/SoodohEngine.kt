@@ -26,8 +26,8 @@ data class EngineDiagnostics(
 
 /**
  * Pure Cefrium Chromium engine manager.
- * Handles pre-init flag tuning, lazy initialization, LRU browser hibernation,
- * idle renderer reaping, and global live preference propagation.
+ * Handles pre-init flag tuning, Chromium CommandLine injection, lazy initialization,
+ * LRU browser hibernation, idle renderer reaping, and global live preference propagation.
  */
 object SoodohEngine {
     @Volatile
@@ -43,6 +43,9 @@ object SoodohEngine {
     private var flagsApplied = false
 
     @Volatile
+    private var commandLineApplied = false
+
+    @Volatile
     private var postInitConfigured = false
 
     @Volatile
@@ -54,10 +57,10 @@ object SoodohEngine {
 
     /**
      * Zero-blocking startup warm-up called from [android.app.Application.onCreate].
-     * Applies pre-init Chromium/Cefrium flags and initializes preferences without
+     * Applies pre-init Cefrium flags and initializes preferences without
      * blocking the main thread on full Chromium startup.
      */
-    fun warmUp(context: Context, engineConfig: SoodohEngineConfig = SoodohEngineConfig()) {
+    fun warmUp(context: Context, engineConfig: SoodohEngineConfig = SoodohEngineConfig.forDevice(context)) {
         val appCtx = context.applicationContext
         config = engineConfig
         SoodohPreferences.init(appCtx)
@@ -79,8 +82,56 @@ object SoodohEngine {
     }
 
     /**
-     * Lazily initializes Chromium on first tab attach, applies DNS & WebRTC privacy flags,
-     * and asynchronously loads EasyList + YouTube ad-block rules on [Dispatchers.IO].
+     * Injects tuned Chromium 158 switches and feature flags into `org.chromium.base.CommandLine`
+     * before [Cefrium.initialize] starts native Chromium. Cefrium preserves any pre-initialized
+     * CommandLine and merges its own features on top.
+     */
+    private fun applyChromiumCommandLine(cfg: SoodohEngineConfig) {
+        if (commandLineApplied) return
+        synchronized(this) {
+            if (commandLineApplied) return
+            runCatching {
+                val clClass = Class.forName("org.chromium.base.CommandLine")
+                val isInit = clClass.getMethod("isInitialized").invoke(null) as Boolean
+                if (!isInit) {
+                    clClass.getMethod("init", Array<String>::class.java).invoke(null, arrayOf<String>())
+                }
+                val instance = clClass.getMethod("getInstance").invoke(null)
+                val appendSwitch = clClass.getMethod("appendSwitch", String::class.java)
+                val appendSwitchWithValue =
+                    clClass.getMethod("appendSwitchWithValue", String::class.java, String::class.java)
+                val getSwitchValue =
+                    clClass.getMethod("getSwitchValue", String::class.java, String::class.java)
+
+                cfg.chromiumSwitches.forEach { sw ->
+                    appendSwitch.invoke(instance, sw)
+                }
+                appendSwitchWithValue.invoke(instance, "renderer-process-limit", cfg.rendererProcessLimit.toString())
+                appendSwitchWithValue.invoke(instance, "disk-cache-size", cfg.diskCacheSizeBytes.toString())
+                appendSwitchWithValue.invoke(instance, "media-cache-size", cfg.mediaCacheSizeBytes.toString())
+
+                fun mergeFeatureList(switchName: String, additions: List<String>) {
+                    if (additions.isEmpty()) return
+                    val existing = (getSwitchValue.invoke(instance, switchName, "") as? String).orEmpty()
+                    val merged = buildSet {
+                        if (existing.isNotBlank()) {
+                            existing.split(',').map(String::trim).filter(String::isNotEmpty).forEach(::add)
+                        }
+                        addAll(additions)
+                    }.joinToString(",")
+                    appendSwitchWithValue.invoke(instance, switchName, merged)
+                }
+
+                mergeFeatureList("enable-features", cfg.enableFeatures)
+                mergeFeatureList("disable-features", cfg.disableFeatures)
+            }
+            commandLineApplied = true
+        }
+    }
+
+    /**
+     * Lazily initializes Chromium on first tab attach, applies Chromium CommandLine + DNS & WebRTC
+     * flags, and asynchronously loads EasyList + YouTube ad-block rules on [Dispatchers.IO].
      */
     fun ensureInitialized(context: Context) {
         val appCtx = context.applicationContext
@@ -89,6 +140,7 @@ object SoodohEngine {
         applyPreInitFlags(cfg)
 
         if (!Cefrium.isInitialized()) {
+            applyChromiumCommandLine(cfg)
             Cefrium.initialize(appCtx)
         }
 
