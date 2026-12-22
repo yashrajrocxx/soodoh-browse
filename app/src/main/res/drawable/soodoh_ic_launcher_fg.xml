@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Open geometric ring: clean off-white stroke with top-right breathing break -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M71.5,41.5A21.5,21.5 0 1,1 60.5,33.5"
+        android:strokeWidth="5.2"
+        android:strokeColor="#F1F3F6"
+        android:strokeLineCap="round" />
+    <!-- Minimalist forward/horizon chevron inside lens -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M48.5,45.5L59.5,54L48.5,62.5"
+        android:strokeWidth="5.2"
+        android:strokeColor="#DDE3EE"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Single Pixel-blue accent dot completing the open ring -->
+    <path
+        android:fillColor="#A8C7FA"
+        android:pathData="M67.2,34.8m-4.2,0a4.2,4.2 0 1,0 8.4,0a4.2,4.2 0 1,0 -8.4,0" />
+</vector>

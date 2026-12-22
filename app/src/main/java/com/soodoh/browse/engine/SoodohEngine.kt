@@ -1,0 +1,218 @@
+package com.soodoh.browse.engine
+
+import android.content.ComponentCallbacks2
+import android.content.Context
+import android.content.Intent
+import com.cefrium.Cefrium
+import com.cefrium.CefriumBrowser
+import com.cefrium.CefriumProfile
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import java.lang.ref.WeakReference
+import java.util.Collections
+import java.util.WeakHashMap
+
+data class EngineDiagnostics(
+    val cefriumVersion: String,
+    val chromiumVersion: String,
+    val isInitialized: Boolean,
+    val liveBrowsers: Int,
+    val activeRenderers: Int,
+    val zeroFrameRenderers: Int,
+    val totalRenderFrames: Int,
+)
+
+/**
+ * Pure Cefrium Chromium engine manager.
+ * Handles pre-init flag tuning, lazy initialization, LRU browser hibernation,
+ * idle renderer reaping, and global live preference propagation.
+ */
+object SoodohEngine {
+    @Volatile
+    var config: SoodohEngineConfig = SoodohEngineConfig()
+        private set
+
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val liveSessions: MutableSet<SoodohTabSession> =
+        Collections.newSetFromMap(WeakHashMap())
+    private val lruBrowsers = ArrayDeque<WeakReference<SoodohTabSession>>()
+
+    @Volatile
+    private var flagsApplied = false
+
+    @Volatile
+    private var postInitConfigured = false
+
+    @Volatile
+    private var adRulesRequested = false
+
+    @Volatile
+    var activeSession: WeakReference<SoodohTabSession>? = null
+        private set
+
+    /**
+     * Zero-blocking startup warm-up called from [android.app.Application.onCreate].
+     * Applies pre-init Chromium/Cefrium flags and initializes preferences without
+     * blocking the main thread on full Chromium startup.
+     */
+    fun warmUp(context: Context, engineConfig: SoodohEngineConfig = SoodohEngineConfig()) {
+        val appCtx = context.applicationContext
+        config = engineConfig
+        SoodohPreferences.init(appCtx)
+        applyPreInitFlags(engineConfig)
+    }
+
+    private fun applyPreInitFlags(cfg: SoodohEngineConfig) {
+        if (flagsApplied) return
+        synchronized(this) {
+            if (flagsApplied) return
+            Cefrium.setLibraryPrefetchEnabled(cfg.libraryPrefetchEnabled)
+            Cefrium.setGpuProcessEnabled(cfg.gpuProcessEnabled)
+            Cefrium.setComponentUpdatesEnabled(cfg.componentUpdatesEnabled)
+            Cefrium.setNetworkTimeQueriesEnabled(cfg.networkTimeQueriesEnabled)
+            Cefrium.setDrmPreprovisioningAtStartupEnabled(cfg.drmPreprovisioningAtStartupEnabled)
+            Cefrium.setRemoteDebuggingEnabled(cfg.remoteDebuggingEnabled)
+            flagsApplied = true
+        }
+    }
+
+    /**
+     * Lazily initializes Chromium on first tab attach, applies DNS & WebRTC privacy flags,
+     * and asynchronously loads EasyList + YouTube ad-block rules on [Dispatchers.IO].
+     */
+    fun ensureInitialized(context: Context) {
+        val appCtx = context.applicationContext
+        val cfg = config
+        SoodohPreferences.init(appCtx)
+        applyPreInitFlags(cfg)
+
+        if (!Cefrium.isInitialized()) {
+            Cefrium.initialize(appCtx)
+        }
+
+        if (!postInitConfigured) {
+            synchronized(this) {
+                if (!postInitConfigured) {
+                    runCatching { Cefrium.setSecureDns(cfg.secureDnsMode, cfg.secureDnsTemplate) }
+                    runCatching {
+                        CefriumProfile.getDefault().setWebRtcIpHandlingPolicy(cfg.webRtcIpPolicy)
+                    }
+                    postInitConfigured = true
+                }
+            }
+        }
+
+        if (!adRulesRequested && SoodohPreferences.adBlockEnabled.value) {
+            adRulesRequested = true
+            ioScope.launch {
+                runCatching { Cefrium.downloadAndLoadEasyList(appCtx) }
+                runCatching { Cefrium.loadYouTubeAdRules() }
+            }
+        }
+    }
+
+    fun createSession(private: Boolean = false): SoodohTabSession =
+        SoodohTabSession(isPrivate = private)
+
+    fun profileFor(private: Boolean): CefriumProfile =
+        if (private) CefriumProfile.incognito() else CefriumProfile.getDefault()
+
+    fun preconnect(url: String) {
+        if (!Cefrium.isInitialized() || url.isBlank()) return
+        runCatching { CefriumProfile.getDefault().preconnect(url) }
+    }
+
+    internal fun trackSession(session: SoodohTabSession) {
+        synchronized(liveSessions) { liveSessions.add(session) }
+    }
+
+    internal fun markActive(session: SoodohTabSession) {
+        activeSession = WeakReference(session)
+        synchronized(lruBrowsers) {
+            lruBrowsers.removeAll { it.get() == null || it.get() === session }
+            lruBrowsers.addLast(WeakReference(session))
+        }
+    }
+
+    internal fun evictIfNeeded(keep: SoodohTabSession) {
+        val limit = config.maxLiveBrowsers.coerceAtLeast(1)
+        val toHibernate = mutableListOf<SoodohTabSession>()
+        synchronized(lruBrowsers) {
+            lruBrowsers.removeAll { it.get() == null || !it.get()!!.hasLiveBrowser() }
+            while (lruBrowsers.size >= limit) {
+                val oldest = lruBrowsers.removeFirst().get() ?: continue
+                if (oldest !== keep) toHibernate.add(oldest)
+            }
+        }
+        if (toHibernate.isNotEmpty()) {
+            toHibernate.forEach { it.hibernate() }
+            reapIdleRenderers()
+        }
+    }
+
+    fun trimMemory(level: Int) {
+        @Suppress("DEPRECATION")
+        val isPressure = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        if (!isPressure) return
+
+        val keep = activeSession?.get()
+        val toHibernate = mutableListOf<SoodohTabSession>()
+        synchronized(lruBrowsers) {
+            val it = lruBrowsers.iterator()
+            while (it.hasNext()) {
+                val s = it.next().get()
+                if (s == null || !s.hasLiveBrowser()) {
+                    it.remove()
+                } else if (s !== keep) {
+                    toHibernate.add(s)
+                    it.remove()
+                }
+            }
+        }
+        toHibernate.forEach { it.hibernate() }
+        reapIdleRenderers()
+    }
+
+    fun reapIdleRenderers() {
+        if (!Cefrium.isInitialized()) return
+        runCatching { CefriumBrowser.reapUnusedRenderers() }
+    }
+
+    fun applyGlobalAdBlock(enabled: Boolean) {
+        synchronized(liveSessions) { liveSessions.toList() }.forEach { it.applyAdBlock(enabled) }
+    }
+
+    fun applyGlobalDarkMode(enabled: Boolean) {
+        synchronized(liveSessions) { liveSessions.toList() }.forEach { it.applyDarkMode(enabled) }
+    }
+
+    fun applyGlobalDesktopMode(enabled: Boolean) {
+        synchronized(liveSessions) { liveSessions.toList() }.forEach { it.applyDesktopMode(enabled) }
+    }
+
+    fun dispatchActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean =
+        activeSession?.get()?.handleActivityResult(requestCode, resultCode, data) == true
+
+    fun dispatchRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<String>,
+        grantResults: IntArray,
+    ): Boolean =
+        activeSession?.get()?.handleRequestPermissionsResult(requestCode, permissions, grantResults) == true
+
+    fun diagnostics(): EngineDiagnostics {
+        val initialized = Cefrium.isInitialized()
+        return EngineDiagnostics(
+            cefriumVersion = runCatching { Cefrium.getVersion() }.getOrDefault("0.23.0"),
+            chromiumVersion = runCatching { Cefrium.getChromiumVersion() }.getOrDefault("158.0.8127.18"),
+            isInitialized = initialized,
+            liveBrowsers = if (initialized) runCatching { CefriumBrowser.liveBrowserCount() }.getOrDefault(0) else 0,
+            activeRenderers = if (initialized) runCatching { CefriumBrowser.activeRenderProcessCount() }.getOrDefault(0) else 0,
+            zeroFrameRenderers = if (initialized) runCatching { CefriumBrowser.zeroFrameRenderProcessCount() }.getOrDefault(0) else 0,
+            totalRenderFrames = if (initialized) runCatching { CefriumBrowser.totalRenderFrameHostCount() }.getOrDefault(0) else 0,
+        )
+    }
+}
