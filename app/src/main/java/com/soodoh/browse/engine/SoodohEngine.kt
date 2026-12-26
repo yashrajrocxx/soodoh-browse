@@ -9,6 +9,8 @@ import android.os.SystemClock
 import com.cefrium.Cefrium
 import com.cefrium.CefriumBrowser
 import com.cefrium.CefriumProfile
+import com.cefrium.CefriumRequestChange
+import com.cefrium.CefriumResourceInterceptor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -32,13 +34,23 @@ data class EngineDiagnostics(
 /**
  * Pure Cefrium Chromium engine manager.
  * Handles pre-init flag tuning, Chromium CommandLine injection, lazy initialization,
- * LRU + idle-timeout browser hibernation, idle renderer reaping, clear browsing data,
- * and live preferences.
+ * pluggable ad/tracker blocking (EasyList + YouTube rules + [SoodohAdBlocker]),
+ * third-party cookie blocking, LRU + idle-timeout browser hibernation,
+ * idle renderer reaping, clear browsing data, and live preferences.
  */
 object SoodohEngine {
     @Volatile
     var config: SoodohEngineConfig = SoodohEngineConfig()
         private set
+
+    /**
+     * Pluggable network-thread ad/tracker blocker.
+     * Powered by the native Rust `adblock-rust` (`0.14.0`) engine with configurable
+     * EasyList, EasyPrivacy, uBlock, AdGuard Mobile, Peter Lowe, Fanboy Annoyances,
+     * custom URL lists, and custom user rules.
+     */
+    @Volatile
+    var adBlocker: SoodohAdBlocker = AdBlockFilterManager
 
     /** Optional global fallback delegate for tab events (permissions, dialogs, SSL, downloads). */
     @Volatile
@@ -54,6 +66,32 @@ object SoodohEngine {
 
     private val idleSweepRunnable = Runnable { hibernateIdleTabs() }
 
+    internal val resourceInterceptor: CefriumResourceInterceptor = object : CefriumResourceInterceptor {
+        override fun shouldBlockRequest(request: CefriumBrowser.ResourceRequest): Boolean {
+            if (!SoodohPreferences.adBlockEnabled.value) return false
+            return adBlocker.shouldBlock(request)
+        }
+
+        override fun onBeforeSendRequest(request: CefriumBrowser.ResourceRequest): CefriumRequestChange? {
+            if (!SoodohPreferences.adBlockEnabled.value) return null
+            return AdBlockFilterManager.maybeRewriteRequest(request)
+        }
+
+        override fun onCanSendCookie(
+            url: String,
+            firstPartyUrl: String,
+            name: String,
+            value: String,
+        ): Boolean = allowCookie(url, firstPartyUrl)
+
+        override fun onCanSaveCookie(
+            url: String,
+            firstPartyUrl: String,
+            name: String,
+            value: String,
+        ): Boolean = allowCookie(url, firstPartyUrl)
+    }
+
     @Volatile
     private var flagsApplied = false
 
@@ -62,6 +100,9 @@ object SoodohEngine {
 
     @Volatile
     private var postInitConfigured = false
+
+    @Volatile
+    private var incognitoConfigured = false
 
     @Volatile
     private var adRulesRequested = false
@@ -81,7 +122,9 @@ object SoodohEngine {
     fun warmUp(context: Context, engineConfig: SoodohEngineConfig = SoodohEngineConfig.forDevice(context)) {
         val appCtx = context.applicationContext
         config = engineConfig
+        FaviconCache.init(appCtx)
         SoodohPreferences.init(appCtx)
+        AdBlockFilterManager.init(appCtx)
         applyPreInitFlags(engineConfig)
     }
 
@@ -149,8 +192,8 @@ object SoodohEngine {
 
     /**
      * Lazily initializes Chromium on first tab attach, applies Chromium CommandLine + DNS & WebRTC
-     * flags, asynchronously loads EasyList + YouTube ad-block rules, and sweeps any orphaned
-     * download staging files from previous crashes.
+     * flags, installs the profile-level ad/tracker + 3rd-party cookie interceptor, asynchronously
+     * loads EasyList + YouTube ad-block rules, and sweeps orphaned download staging files.
      */
     fun ensureInitialized(context: Context) {
         val appCtx = context.applicationContext
@@ -168,7 +211,9 @@ object SoodohEngine {
                 if (!postInitConfigured) {
                     runCatching { Cefrium.setSecureDns(cfg.secureDnsMode, cfg.secureDnsTemplate) }
                     runCatching {
-                        CefriumProfile.getDefault().setWebRtcIpHandlingPolicy(cfg.webRtcIpPolicy)
+                        val defaultProfile = CefriumProfile.getDefault()
+                        defaultProfile.setWebRtcIpHandlingPolicy(cfg.webRtcIpPolicy)
+                        defaultProfile.setResourceInterceptor(resourceInterceptor)
                     }
                     postInitConfigured = true
                 }
@@ -187,13 +232,41 @@ object SoodohEngine {
             }
         }
 
-        if (!adRulesRequested && SoodohPreferences.adBlockEnabled.value) {
-            adRulesRequested = true
-            ioScope.launch {
-                runCatching { Cefrium.downloadAndLoadEasyList(appCtx) }
-                runCatching { Cefrium.loadYouTubeAdRules() }
-            }
+        if (SoodohPreferences.adBlockEnabled.value) {
+            ensureAdRulesLoaded(appCtx)
         }
+    }
+
+    private fun ensureAdRulesLoaded(appCtx: Context) {
+        if (adRulesRequested || !Cefrium.isInitialized()) return
+        adRulesRequested = true
+        // When the native Rust adblocker is loaded, let it own EasyList/uBlock/privacy lists
+        // authoritatively so user-configured toggles and stats stay exact. Keep Cefrium's YouTube
+        // media-level rules as a bonus layer.
+        ioScope.launch {
+            if (!RustAdBlockNative.isLibraryLoaded) {
+                runCatching { Cefrium.downloadAndLoadEasyList(appCtx) }
+            }
+            runCatching { Cefrium.loadYouTubeAdRules() }
+        }
+    }
+
+    /**
+     * Schedules lazy Chromium initialization on the main-thread idle queue after the first UI frame
+     * has rendered so Speed Dial launches instantaneously while the first site tap feels instant.
+     */
+    fun scheduleIdleWarmUp(context: Context, delayMs: Long = 260L) {
+        if (Cefrium.isInitialized()) return
+        val appCtx = context.applicationContext
+        mainHandler.postDelayed({
+            if (Cefrium.isInitialized()) return@postDelayed
+            Looper.myQueue().addIdleHandler {
+                if (!Cefrium.isInitialized()) {
+                    ensureInitialized(appCtx)
+                }
+                false
+            }
+        }, delayMs)
     }
 
     fun createSession(
@@ -201,12 +274,26 @@ object SoodohEngine {
         delegate: SoodohTabDelegate? = null,
     ): SoodohTabSession = SoodohTabSession(isPrivate = private, delegate = delegate)
 
-    fun profileFor(private: Boolean): CefriumProfile =
-        if (private) CefriumProfile.incognito() else CefriumProfile.getDefault()
+    fun profileFor(private: Boolean): CefriumProfile {
+        val profile = if (private) CefriumProfile.incognito() else CefriumProfile.getDefault()
+        if (private && Cefrium.isInitialized() && !incognitoConfigured) {
+            synchronized(this) {
+                if (!incognitoConfigured) {
+                    runCatching {
+                        profile.setWebRtcIpHandlingPolicy(config.webRtcIpPolicy)
+                        profile.setResourceInterceptor(resourceInterceptor)
+                    }
+                    incognitoConfigured = true
+                }
+            }
+        }
+        return profile
+    }
 
     fun preconnect(url: String) {
         if (!Cefrium.isInitialized() || url.isBlank()) return
-        runCatching { CefriumProfile.getDefault().preconnect(url) }
+        val target = if (url.contains("://")) url else "https://$url"
+        runCatching { CefriumProfile.getDefault().preconnect(target) }
     }
 
     /** Clears all cookies for the default or incognito profile and flushes cookie storage. */
@@ -390,6 +477,7 @@ object SoodohEngine {
         if (isCritical) {
             clearAllCaches()
         }
+        AdBlockFilterManager.trimMemory()
         reapIdleRenderers()
         scheduleIdleHibernationSweep()
     }
@@ -399,7 +487,10 @@ object SoodohEngine {
         runCatching { CefriumBrowser.reapUnusedRenderers() }
     }
 
-    fun applyGlobalAdBlock(enabled: Boolean) {
+    fun applyGlobalAdBlock(enabled: Boolean, context: Context? = null) {
+        if (enabled && context != null) {
+            ensureAdRulesLoaded(context.applicationContext)
+        }
         synchronized(liveSessions) { liveSessions.toList() }.forEach { it.applyAdBlock(enabled) }
     }
 
@@ -433,4 +524,47 @@ object SoodohEngine {
             totalRenderFrames = if (initialized) runCatching { CefriumBrowser.totalRenderFrameHostCount() }.getOrDefault(0) else 0,
         )
     }
+
+    private fun allowCookie(url: String, firstPartyUrl: String): Boolean {
+        if (!SoodohPreferences.blockThirdPartyCookies.value) return true
+        // Empty site-for-cookies indicates a cross-site nested frame (third-party request).
+        if (firstPartyUrl.isEmpty()) return false
+        val reqSite = registrableSite(url)
+        val topSite = registrableSite(firstPartyUrl)
+        if (reqSite.isEmpty() || topSite.isEmpty()) return true
+        return reqSite == topSite
+    }
+
+    /** Fast allocation-light eTLD+1 approximation for third-party cookie gating on network thread. */
+    private fun registrableSite(rawUrl: String): String {
+        val schemeEnd = rawUrl.indexOf("://")
+        if (schemeEnd < 0) return ""
+        val hostStart = schemeEnd + 3
+        var hostEnd = rawUrl.length
+        for (i in hostStart until rawUrl.length) {
+            val c = rawUrl[i]
+            if (c == '/' || c == '?' || c == '#' || c == ':') {
+                hostEnd = i
+                break
+            }
+        }
+        if (hostEnd <= hostStart) return ""
+        val host = rawUrl.substring(hostStart, hostEnd).lowercase()
+        if (host == "localhost" || host.first().isDigit() || host.indexOf(':') >= 0) return host
+        val lastDot = host.lastIndexOf('.')
+        if (lastDot <= 0) return host
+        val secondLastDot = host.lastIndexOf('.', lastDot - 1)
+        if (secondLastDot < 0) return host
+        val sld = host.substring(secondLastDot + 1, lastDot)
+        val tld = host.substring(lastDot + 1)
+        if (tld.length == 2 && sld in COMMON_SECOND_LEVEL_TLDS) {
+            val thirdLastDot = host.lastIndexOf('.', secondLastDot - 1)
+            return if (thirdLastDot >= 0) host.substring(thirdLastDot + 1) else host
+        }
+        return host.substring(secondLastDot + 1)
+    }
+
+    private val COMMON_SECOND_LEVEL_TLDS = setOf(
+        "co", "com", "org", "net", "edu", "gov", "ac", "or", "ne", "go",
+    )
 }

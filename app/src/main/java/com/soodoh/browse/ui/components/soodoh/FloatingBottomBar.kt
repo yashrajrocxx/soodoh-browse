@@ -1,0 +1,542 @@
+package com.soodoh.browse.ui.components.soodoh
+
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
+import com.soodoh.browse.ui.components.SiteFavicon
+import com.soodoh.browse.ui.components.SoodohIcon
+import com.soodoh.browse.ui.icons.PixelIcons
+import com.soodoh.browse.ui.motion.SoodohMotion
+import com.soodoh.browse.ui.motion.soodohPress
+import com.soodoh.browse.ui.theme.Soodoh
+import com.soodoh.browse.ui.theme.SoodohMetrics
+import com.soodoh.browse.ui.theme.SoodohType
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.sign
+import kotlin.math.tanh
+
+/**
+ * Fluid 3-piece Soodoh floating bottom cluster:
+ *      [ Home ]   [ (f) example.com | Home 1/3 ]   [ ⋮ ]
+ *
+ * Magnetic horizontal gesture mechanics:
+ *  - Smooth rubber-band `tanh` resistance so dragging feels weighty and responsive (never rigid).
+ *  - `VelocityTracker` fling detection so a quick flick switches tabs or Speed Dial folders even
+ *    on a short swipe.
+ *  - Crisp haptic commit tick the moment your thumb crosses the switch threshold, with coupled
+ *    subtle parallax on the flanking Home / More squircles and directional content crossfade.
+ */
+@Composable
+fun FloatingBottomBar(
+    isNewTab: Boolean,
+    centerLabel: String,
+    isSecure: Boolean,
+    isPrivate: Boolean,
+    isMinimized: Boolean = false,
+    onHomeClick: () -> Unit,
+    onCenterClick: () -> Unit,
+    onExpandClick: () -> Unit,
+    onSwipeLeft: () -> Unit,
+    onSwipeRight: () -> Unit,
+    onMoreClick: () -> Unit,
+    domainOrUrl: String = centerLabel,
+    folderPageLabel: String? = null,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Soodoh.colors
+    val haptics = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+
+    val swipeThresholdPx = with(density) { 26.dp.toPx() }
+    val maxRubberPx = with(density) { 22.dp.toPx() }
+    val flingVelocityPx = with(density) { 320.dp.toPx() }
+    val gutterRevealPx = with(density) { 10.dp.toPx() }
+
+    val dragSettle = remember { Animatable(0f) }
+    var isSwiping by remember { mutableStateOf(false) }
+    var rawDragX by remember { mutableFloatStateOf(0f) }
+    var armedDir by remember { mutableIntStateOf(0) } // -1 right, +1 left, 0 neutral
+    var lastSwipeDir by remember { mutableIntStateOf(1) }
+
+    val settleSpring = remember {
+        spring<Float>(dampingRatio = 0.88f, stiffness = 560f)
+    }
+
+    val rubberDragX = if (isSwiping) {
+        (tanh((rawDragX / maxRubberPx).toDouble()).toFloat()) * maxRubberPx
+    } else {
+        dragSettle.value
+    }
+    val dragProgress = (abs(rubberDragX) / (maxRubberPx * 0.85f)).coerceIn(0f, 1f)
+    val pullingLeft = rubberDragX < -1f
+    val pullingRight = rubberDragX > 1f
+    val cueAlpha = ((dragProgress - 0.16f) / 0.50f).coerceIn(0f, 0.92f)
+
+    val sideShape = remember { RoundedCornerShape(12.dp) }
+    val centerShape = remember { RoundedCornerShape(12.dp) }
+    val sideBorderColor = if (colors.isLight) colors.borderDefault else colors.borderDarker
+    val centerBorderColor by animateColorAsState(
+        targetValue = if (armedDir != 0) colors.textSubtle else colors.borderDarker,
+        animationSpec = SoodohMotion.snappySpring(),
+        label = "bar3_armed_border",
+    )
+
+    val cleanDisplayLabel = remember(centerLabel, isNewTab) {
+        if (isNewTab) centerLabel else centerLabel.removePrefix("www.")
+    }
+    val fallbackChar = remember(cleanDisplayLabel) {
+        cleanDisplayLabel.firstOrNull()?.uppercase() ?: "•"
+    }
+
+    Box(
+        modifier = modifier
+            .navigationBarsPadding()
+            .padding(bottom = 10.dp)
+            .height(48.dp)
+            .testTag("floating_bottom_bar"),
+        contentAlignment = Alignment.BottomCenter,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            // LEFT: Home squircle nudges outward cleanly to reveal left chevron in open gutter
+            FloatingSideButton(
+                icon = PixelIcons.Home,
+                contentDescription = "Home",
+                iconTint = if (isNewTab) colors.textDefault else colors.textSubtle,
+                borderColor = sideBorderColor,
+                shape = sideShape,
+                onClick = onHomeClick,
+                modifier = Modifier
+                    .width(40.dp)
+                    .height(48.dp)
+                    .graphicsLayer {
+                        translationX = when {
+                            pullingRight -> -gutterRevealPx * dragProgress
+                            pullingLeft -> rubberDragX * 0.10f
+                            else -> 0f
+                        }
+                        val s = 1f - dragProgress * 0.03f
+                        scaleX = s
+                        scaleY = s
+                    }
+                    .testTag("bottom_bar_home"),
+            )
+
+            // CENTER: Magnetic address / Speed Dial folder capsule with flanking outside chevrons
+            val centerInteraction = remember { MutableInteractionSource() }
+            val centerPressed by centerInteraction.collectIsPressedAsState()
+            val centerBg by animateColorAsState(
+                targetValue = if (centerPressed) colors.bgInputSoft else colors.bgCard,
+                animationSpec = SoodohMotion.snappySpring(),
+                label = "bar3_center_bg",
+            )
+            val centerElev by animateDpAsState(
+                targetValue = when {
+                    centerPressed -> 1.5.dp
+                    isSwiping -> 6.dp
+                    else -> 5.dp
+                },
+                animationSpec = SoodohMotion.snappySpring(),
+                label = "bar3_center_elev",
+            )
+            val swipeScale by animateFloatAsState(
+                targetValue = if (isSwiping) 1.02f else 1f,
+                animationSpec = SoodohMotion.snappySpring(),
+                label = "bar3_swipe_scale",
+            )
+
+            Box(
+                modifier = Modifier
+                    .zIndex(2f)
+                    .width(164.dp)
+                    .height(48.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                // Dedicated outside left/right directional chevrons - never overlap pill text/icons
+                if (pullingRight && cueAlpha > 0.02f) {
+                    SoodohIcon(
+                        imageVector = PixelIcons.ChevronLeft,
+                        contentDescription = null,
+                        tint = if (armedDir < 0) colors.brand500 else colors.textMuted,
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .graphicsLayer {
+                                translationX = (-14.dp.toPx() * (0.45f + 0.55f * dragProgress)) + (rubberDragX * 0.22f)
+                                alpha = cueAlpha
+                                val s = 0.8f + 0.25f * dragProgress
+                                scaleX = s
+                                scaleY = s
+                            }
+                            .size(12.dp),
+                    )
+                }
+                if (pullingLeft && cueAlpha > 0.02f) {
+                    SoodohIcon(
+                        imageVector = PixelIcons.ChevronRight,
+                        contentDescription = null,
+                        tint = if (armedDir > 0) colors.brand500 else colors.textMuted,
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .graphicsLayer {
+                                translationX = (14.dp.toPx() * (0.45f + 0.55f * dragProgress)) + (rubberDragX * 0.22f)
+                                alpha = cueAlpha
+                                val s = 0.8f + 0.25f * dragProgress
+                                scaleX = s
+                                scaleY = s
+                            }
+                            .size(12.dp),
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .width(164.dp)
+                        .height(48.dp)
+                        .graphicsLayer {
+                            translationX = rubberDragX * 0.48f
+                            scaleX = swipeScale
+                            scaleY = swipeScale
+                        }
+                        .pointerInput(isNewTab, isMinimized) {
+                            val vt = VelocityTracker()
+                            var totalDx = 0f
+                            detectHorizontalDragGestures(
+                                onDragStart = {
+                                    vt.resetTracking()
+                                    totalDx = 0f
+                                    rawDragX = 0f
+                                    armedDir = 0
+                                    isSwiping = true
+                                },
+                                onDragEnd = {
+                                    val vx = vt.calculateVelocity().x
+                                    val dx = totalDx
+                                    val rubberSnapshot = (tanh((rawDragX / maxRubberPx).toDouble()).toFloat()) * maxRubberPx
+                                    isSwiping = false
+                                    armedDir = 0
+                                    rawDragX = 0f
+                                    scope.launch {
+                                        dragSettle.snapTo(rubberSnapshot)
+                                        dragSettle.animateTo(0f, settleSpring)
+                                    }
+
+                                    val shouldLeft = dx <= -swipeThresholdPx || (vx <= -flingVelocityPx && dx < -12f)
+                                    val shouldRight = dx >= swipeThresholdPx || (vx >= flingVelocityPx && dx > 12f)
+                                    if (shouldLeft) {
+                                        lastSwipeDir = 1
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onSwipeLeft()
+                                    } else if (shouldRight) {
+                                        lastSwipeDir = -1
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onSwipeRight()
+                                    }
+                                },
+                                onDragCancel = {
+                                    val rubberSnapshot = (tanh((rawDragX / maxRubberPx).toDouble()).toFloat()) * maxRubberPx
+                                    isSwiping = false
+                                    armedDir = 0
+                                    rawDragX = 0f
+                                    scope.launch {
+                                        dragSettle.snapTo(rubberSnapshot)
+                                        dragSettle.animateTo(0f, settleSpring)
+                                    }
+                                },
+                                onHorizontalDrag = { change, amount ->
+                                    change.consume()
+                                    vt.addPosition(change.uptimeMillis, change.position)
+                                    totalDx += amount
+                                    rawDragX = totalDx
+                                    val nextArmed = when {
+                                        totalDx <= -swipeThresholdPx -> 1
+                                        totalDx >= swipeThresholdPx -> -1
+                                        else -> 0
+                                    }
+                                    if (nextArmed != 0 && nextArmed != armedDir) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                    armedDir = nextArmed
+                                },
+                            )
+                        }
+                        .clickable(
+                            interactionSource = centerInteraction,
+                            indication = null,
+                            onClick = { if (isMinimized) onExpandClick() else onCenterClick() },
+                        )
+                        .semantics {
+                            contentDescription = if (isNewTab) {
+                                "Speed dial folder $cleanDisplayLabel. Tap to enter URL or swipe to switch folder."
+                            } else {
+                                "Address $cleanDisplayLabel. Tap to enter URL or swipe to switch tab."
+                            }
+                        }
+                        .testTag("bottom_bar_center"),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(164.dp)
+                            .height(40.dp)
+                            .soodohPress(centerInteraction, targetScale = 0.95f)
+                            .shadow(
+                                elevation = centerElev,
+                                shape = centerShape,
+                                ambientColor = colors.shadowAmbient,
+                                spotColor = colors.shadowSpot,
+                            )
+                            .clip(centerShape)
+                            .background(centerBg)
+                            .border(
+                                width = SoodohMetrics.Hairline,
+                                color = centerBorderColor,
+                                shape = centerShape,
+                            )
+                            .padding(horizontal = 11.dp)
+                            .clipToBounds(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        AnimatedContent(
+                            targetState = Triple(cleanDisplayLabel, domainOrUrl, folderPageLabel),
+                            transitionSpec = {
+                                val dir = if (lastSwipeDir >= 0) 1 else -1
+                                (fadeIn(tween(180, easing = SoodohMotion.SheetEasing)) +
+                                    slideInHorizontally(
+                                        spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 520f),
+                                    ) { w -> dir * (w / 3) })
+                                    .togetherWith(
+                                        fadeOut(tween(120, easing = SoodohMotion.SheetEasing)) +
+                                            slideOutHorizontally(tween(150, easing = SoodohMotion.SheetEasing)) { w -> -dir * (w / 3) },
+                                    )
+                            },
+                            label = "bar3_center_swap",
+                            modifier = Modifier.fillMaxSize(),
+                        ) { (label, siteUrl, pageText) ->
+                            Row(
+                                modifier = Modifier.fillMaxSize(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = if (isNewTab && pageText != null) {
+                                    Arrangement.SpaceBetween
+                                } else {
+                                    Arrangement.Center
+                                },
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.weight(1f, fill = false),
+                                ) {
+                                    if (!isNewTab) {
+                                        if (isPrivate) {
+                                            SoodohIcon(
+                                                imageVector = PixelIcons.Shield,
+                                                contentDescription = null,
+                                                tint = colors.textSubtle,
+                                                modifier = Modifier.size(13.dp),
+                                            )
+                                        } else {
+                                            SiteFavicon(
+                                                domainOrUrl = siteUrl,
+                                                fallbackLabel = fallbackChar,
+                                                size = 16.dp,
+                                                cornerRadius = 4.dp,
+                                            )
+                                        }
+                                    } else if (pageText != null) {
+                                        SoodohIcon(
+                                            imageVector = PixelIcons.Search,
+                                            contentDescription = null,
+                                            tint = colors.textMuted,
+                                            modifier = Modifier.size(12.dp),
+                                        )
+                                    }
+
+                                    BasicText(
+                                        text = label,
+                                        style = SoodohType.Label.copy(
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            letterSpacing = (-0.15).sp,
+                                            color = colors.textDefault,
+                                        ),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+
+                                    if (!isNewTab && !isSecure && !isPrivate) {
+                                        SoodohIcon(
+                                            imageVector = PixelIcons.Globe,
+                                            contentDescription = null,
+                                            tint = colors.textMuted,
+                                            modifier = Modifier.size(11.dp),
+                                        )
+                                    }
+                                }
+
+                                if (isNewTab && pageText != null) {
+                                    BasicText(
+                                        text = pageText,
+                                        style = SoodohType.Tabular.copy(
+                                            fontSize = 10.5.sp,
+                                            color = colors.textMuted,
+                                        ),
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(start = 6.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // RIGHT: More squircle nudges outward cleanly to reveal right chevron in open gutter
+            FloatingSideButton(
+                icon = PixelIcons.MoreVertical,
+                contentDescription = "More options",
+                iconTint = colors.textSubtle,
+                borderColor = sideBorderColor,
+                shape = sideShape,
+                onClick = onMoreClick,
+                modifier = Modifier
+                    .width(40.dp)
+                    .height(48.dp)
+                    .graphicsLayer {
+                        translationX = when {
+                            pullingLeft -> gutterRevealPx * dragProgress
+                            pullingRight -> rubberDragX * 0.10f
+                            else -> 0f
+                        }
+                        val s = 1f - dragProgress * 0.03f
+                        scaleX = s
+                        scaleY = s
+                    }
+                    .testTag("bottom_bar_more"),
+            )
+        }
+    }
+}
+
+@Composable
+private fun FloatingSideButton(
+    icon: ImageVector,
+    contentDescription: String,
+    iconTint: Color,
+    borderColor: Color,
+    shape: RoundedCornerShape,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Soodoh.colors
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val bg by animateColorAsState(
+        targetValue = if (pressed) colors.bgInputSoft else colors.bgCard,
+        animationSpec = SoodohMotion.snappySpring(),
+        label = "bar3_side_bg",
+    )
+    val elev by animateDpAsState(
+        targetValue = if (pressed) 1.dp else 4.dp,
+        animationSpec = SoodohMotion.snappySpring(),
+        label = "bar3_side_elev",
+    )
+
+    Box(
+        modifier = modifier
+            .semantics { this.contentDescription = contentDescription }
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .soodohPress(interaction, targetScale = 0.91f)
+                .shadow(
+                    elevation = elev,
+                    shape = shape,
+                    ambientColor = colors.shadowAmbient,
+                    spotColor = colors.shadowSpot,
+                )
+                .clip(shape)
+                .background(bg)
+                .border(
+                    width = SoodohMetrics.Hairline,
+                    color = borderColor,
+                    shape = shape,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            SoodohIcon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = iconTint,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}

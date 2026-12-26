@@ -18,16 +18,17 @@
         android:requestLegacyExternalStorage="true"
         android:roundIcon="@mipmap/soodoh_launcher_round"
         android:supportsRtl="true"
-        android:theme="@style/Theme.Soodoh.EngineShell"
+        android:theme="@style/Theme.Soodoh"
+        android:usesCleartextTraffic="true"
         tools:replace="android:appComponentFactory">
 
         <activity
-            android:name=".EngineShellActivity"
+            android:name=".MainActivity"
             android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density"
             android:exported="true"
             android:hardwareAccelerated="true"
             android:launchMode="singleTask"
-            android:windowSoftInputMode="adjustResize">
+            android:windowSoftInputMode="adjustNothing">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

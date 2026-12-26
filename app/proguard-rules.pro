@@ -4,6 +4,9 @@
 -dontwarn com.cefrium.**
 -dontwarn org.chromium.**
 
+# Keep native adblock-rust JNI bridge exact class and native method names
+-keep class com.soodoh.browse.engine.RustAdBlockNative { *; }
+
 # Keep Soodoh engine public API surface readable
 -keep,allowshrinking,allowoptimization class com.soodoh.browse.engine.** { *; }
 

@@ -1,26 +1,20 @@
-# Future UI Integration Checklist
+# soodoh-browse (v0.1-beta) Roadmap
 
-Engine-backed settings and hooks that are already implemented in `com.soodoh.browse.engine` and ready to wire into the new UI when built:
+## Completed
+- [x] Full Jetpack Compose UI merged with pure Cefrium Chromium 158 backend (zero Android `WebView`)
+- [x] Fast cold startup (`~420-520 ms`) with lazy idle Chromium warm-up and zero-copy FlatBuffer shield loading
+- [x] Compact `TopTabBar` with symmetric spacing, `200 ms` hold dropdown, and swipe-up/down to close
+- [x] `SpeedDialHomepage` with disk-cached favicons, adaptive logo inversion, `220 ms` hold dropdown, drag reorder, and floating `+ Add` pill
+- [x] `FloatingBottomBar` with taut rubber-band swipe physics, velocity fling, outside non-overlapping chevrons, and VSYNC compositor scroll hide/show
+- [x] Redesigned `UrlBottomSheet` with auto-selected URL, active page strip, and site-search chip
+- [x] Native Rust `adblock-rust` `0.14.0` engine (`arm64-v8a`, fat LTO, zero-copy `.dat` cache, 60s regex discard)
+- [x] Network-level blocking, `$removeparam` URL rewriting, and page-specific + generic CSS cosmetic element hiding
+- [x] Configurable `FilterListsScreen` (built-in lists, custom list URLs, custom ABP rules, cosmetic toggle, live counters)
+- [x] Redesigned `SettingsDialog` and `AboutScreen` (`v0.1-beta` with live Chromium/Cefrium/shield diagnostics)
 
-## Settings Screen
-- [ ] **Tab Hibernation Timeout** (`SoodohPreferences.tabHibernationTimeout` / `SoodohPreferences.setTabHibernationTimeout(context, timeout)`):
-  - Picker options from `TabHibernationTimeout`:
-    - `5 minutes` (`TabHibernationTimeout.FIVE_MINUTES`)
-    - `10 minutes` (`TabHibernationTimeout.TEN_MINUTES`, default)
-    - `20 minutes` (`TabHibernationTimeout.TWENTY_MINUTES`)
-    - `1 day` (`TabHibernationTimeout.ONE_DAY`)
-    - `7 days` (`TabHibernationTimeout.SEVEN_DAYS`)
-  - Background, non-audio tabs are hibernated automatically after the chosen idle duration while preserving navigation history.
-- [ ] **Ad Blocker toggle** (`SoodohPreferences.adBlockEnabled` / `setAdBlockEnabled`)
-- [ ] **Website Dark Mode** (`SoodohPreferences.darkModeWebsites` / `setDarkModeWebsites` — `null` = Follow System, `true` = Always Dark, `false` = Light)
-- [ ] **Desktop Site Default toggle** (`SoodohPreferences.desktopSiteDefault` / `setDesktopSiteDefault`)
-- [ ] **Clear Browsing Data** (`SoodohEngine.clearAllBrowsingData()`, `clearAllCookies()`, `clearAllCaches()`, `clearSiteData(origin)`)
-
-## Browser UI Hooks (`SoodohTabDelegate`)
-- [ ] **Site Permissions dialog** (`onPermissionRequest` — currently safely denied by default)
-- [ ] **JS Alert / Confirm / Prompt dialog** (`onJsDialog` — currently safely dismissed by default)
-- [ ] **SSL Certificate Warning page/dialog** (`onSslError` — currently blocked by default)
-- [ ] **Long-press Context Menu** (`onContextMenu(session, linkUrl, srcUrl)`)
-- [ ] **New Tab from `target="_blank"`** (`onCreateWindow`)
-- [ ] **Download Progress & Completion snackbar** (`onDownloadEvent(DownloadEvent)`)
-- [ ] **Speculative Preconnect** (`SoodohEngine.preconnect(url)` while typing in the URL bar)
+## Next Ideas
+- [ ] Per-site shield toggle and allowlist directly inside the bottom bar menu
+- [ ] Full cookie / site-data viewer per origin (`CefriumProfile.listSiteData`)
+- [ ] Download manager open/share/retry actions
+- [ ] Optional `adblock-rust` scriptlet resources package for expanded anti-adblock rules
+- [ ] Adaptive tablet / foldable multi-pane layout

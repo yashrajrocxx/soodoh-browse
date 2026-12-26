@@ -17,6 +17,7 @@ import android.webkit.ValueCallback
 import android.widget.Toast
 import com.cefrium.CefriumBrowser
 import com.cefrium.CefriumChromeClient
+import com.cefrium.CefriumContextMenu
 import com.cefrium.CefriumDownloadClient
 import com.cefrium.CefriumFileChooserCallback
 import com.cefrium.CefriumFileChooserParams
@@ -26,6 +27,12 @@ import com.cefrium.CefriumNavigationClient
 import com.cefrium.CefriumNavigationRequest
 import com.cefrium.CefriumPermissionRequest
 import com.cefrium.CefriumRendererTerminationStatus
+import com.cefrium.CefriumSslError
+import org.chromium.cc.mojom.RootScrollOffsetUpdateFrequency
+import org.chromium.content_public.browser.GestureListenerManager
+import org.chromium.content_public.browser.GestureStateListener
+import org.chromium.content_public.browser.RenderCoordinates
+import org.chromium.content_public.browser.WebContents
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -48,6 +55,8 @@ data class TabState(
     val isHibernated: Boolean = false,
     val blockedCount: Int = 0,
     val lastError: String? = null,
+    val lastErrorCode: Int = 0,
+    val lastErrorUrl: String? = null,
 )
 
 data class TabSnapshot(
@@ -58,8 +67,9 @@ data class TabSnapshot(
 /**
  * Pure Chromium tab session backed by [CefriumBrowser].
  * Lazily allocates the native browser on first attach, queues navigation made beforehand,
- * resolves external app intents, saves downloads into the public Downloads directory,
- * auto-recovers from renderer OOM/crashes, and supports lossless hibernation/restore.
+ * resolves external app intents, fetches native favicons, extracts page theme-color via
+ * CSP-proof `Runtime.evaluate`, saves downloads into public Downloads, auto-recovers from
+ * renderer OOM/crashes, and supports lossless hibernation/restore.
  */
 class SoodohTabSession(
     val isPrivate: Boolean = false,
@@ -84,9 +94,20 @@ class SoodohTabSession(
     private var pendingHtml: Triple<String, String, String>? = null
     private var pendingRestore: TabSnapshot? = null
     private var lastFindText: String = ""
+    private var lastThemeExtractionUrl: String = ""
+    private var lastCosmeticUrl: String = ""
+    private val pendingThemeRunnables = mutableListOf<Runnable>()
+    private var attachedGestureManager: GestureListenerManager? = null
+    private var attachedGestureListener: GestureStateListener? = null
+    private var attachedWebContents: WebContents? = null
+    private var rootScrollActive: Boolean = false
+    @Volatile
+    internal var compositorMovedThisGesture: Boolean = false
 
     /** Tracks staged temp download paths that must be moved into MediaStore.Downloads on completion. */
     private val stagedDownloads = ConcurrentHashMap<String, String>()
+    /** Tracks last emitted download percent per download ID to avoid spamming UI recompositions. */
+    private val lastDownloadPercent = ConcurrentHashMap<Int, Int>()
 
     private val _state = MutableStateFlow(
         TabState(
@@ -146,7 +167,8 @@ class SoodohTabSession(
 
         // Apply engine & performance flags immediately before first navigation
         b.setBackgroundColor(if (darkMode) cfg.darkSurfaceColor else cfg.lightSurfaceColor)
-        b.setAdBlockEnabled(SoodohPreferences.adBlockEnabled.value)
+        b.setAdBlockEnabled(SoodohPreferences.adBlockEnabled.value && !RustAdBlockNative.isLibraryLoaded)
+        b.setResourceInterceptor(SoodohEngine.resourceInterceptor)
         b.setDarkMode(darkMode)
         b.setJavaScriptEnabled(true)
         b.setPullToRefreshEnabled(cfg.pullToRefreshEnabled)
@@ -160,8 +182,9 @@ class SoodohTabSession(
         }
 
         wireClients(b)
+        ensureScrollObserver(b)
 
-        _state.update { it.copy(isHibernated = false, lastError = null) }
+        _state.update { it.copy(isHibernated = false, lastError = null, lastErrorCode = 0, lastErrorUrl = null) }
 
         // Flush any queued navigation or hibernation restore
         val restore = pendingRestore
@@ -224,6 +247,83 @@ class SoodohTabSession(
         return runCatching { activity.startActivity(viewIntent); true }.getOrDefault(false)
     }
 
+    private fun cancelPendingThemeExtractions() {
+        pendingThemeRunnables.forEach { mainHandler.removeCallbacks(it) }
+        pendingThemeRunnables.clear()
+    }
+
+    private fun applyCosmeticFiltering(b: CefriumBrowser, includeGenericScan: Boolean) {
+        if (!SoodohPreferences.adBlockEnabled.value || !AdBlockFilterManager.cosmeticEnabled.value) return
+        val currentUrl = runCatching { b.url }.getOrNull().orEmpty()
+        if (!currentUrl.startsWith("http://") && !currentUrl.startsWith("https://")) return
+
+        val script = AdBlockFilterManager.buildCosmeticScript(currentUrl)
+        if (!script.isNullOrEmpty()) {
+            runCatching { b.evaluateJavaScript(script) }
+        }
+
+        if (!includeGenericScan) return
+        runCatching {
+            b.evaluateJavaScript(AdBlockFilterManager.buildGenericCollectorJs()) { raw ->
+                if (raw.isNullOrBlank()) return@evaluateJavaScript
+                val unquoted = runCatching {
+                    val trimmed = raw.trim()
+                    if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+                        org.json.JSONTokener(trimmed).nextValue() as? String ?: ""
+                    } else {
+                        trimmed
+                    }
+                }.getOrDefault("")
+                if (unquoted.isBlank()) return@evaluateJavaScript
+                SoodohEngine.ioScope.launch {
+                    val obj = runCatching { org.json.JSONObject(unquoted) }.getOrNull() ?: return@launch
+                    val classesJson = obj.optJSONArray("c")?.toString() ?: "[]"
+                    val idsJson = obj.optJSONArray("i")?.toString() ?: "[]"
+                    val css = AdBlockFilterManager.resolveGenericCosmeticCss(currentUrl, classesJson, idsJson)
+                    if (!css.isNullOrBlank()) {
+                        val injectJs = AdBlockFilterManager.buildGenericCssInjectJs(css)
+                        runOnMain {
+                            if (browser === b) {
+                                runCatching { b.evaluateJavaScript(injectJs) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun scheduleThemeColorExtraction(b: CefriumBrowser, allowNull: Boolean) {
+        val currentUrl = runCatching { b.url }.getOrNull().orEmpty()
+        if (!currentUrl.startsWith("http://") && !currentUrl.startsWith("https://")) return
+        val act = attachedActivity?.get()
+        val appIsDark = if (act != null) SoodohPreferences.effectiveDarkMode(act) else false
+        runCatching {
+            b.evaluateJavaScript(buildThemeColorJs(appIsDark)) { raw ->
+                val parsed = parseCssColorToArgb(raw)
+                if (parsed != null || allowNull) {
+                    activeDelegate()?.onThemeColorChanged(this@SoodohTabSession, parsed)
+                }
+            }
+        }
+    }
+
+    private fun scheduleThemeColorPasses(b: CefriumBrowser, url: String) {
+        cancelPendingThemeExtractions()
+        lastThemeExtractionUrl = url
+        scheduleThemeColorExtraction(b, allowNull = true)
+        listOf(300L, 900L).forEach { delayMs ->
+            val r = Runnable {
+                val activeBrowser = browser
+                if (activeBrowser === b && lastThemeExtractionUrl == url) {
+                    scheduleThemeColorExtraction(b, allowNull = false)
+                }
+            }
+            pendingThemeRunnables.add(r)
+            mainHandler.postDelayed(r, delayMs)
+        }
+    }
+
     private fun wireClients(b: CefriumBrowser) {
         b.setNavigationClient(
             object : CefriumNavigationClient {
@@ -242,34 +342,91 @@ class SoodohTabSession(
                             blockedCount = runCatching { browser.blockedCount }.getOrDefault(it.blockedCount),
                         )
                     }
+                    if (url != lastThemeExtractionUrl && url.startsWith("http")) {
+                        scheduleThemeColorExtraction(browser, allowNull = false)
+                    }
                 }
 
                 override fun onLoadStart(browser: CefriumBrowser, url: String) {
-                    _state.update { it.copy(url = url, isLoading = true, lastError = null) }
+                    ensureScrollObserver(browser)
+                    cancelPendingThemeExtractions()
+                    _state.update {
+                        it.copy(
+                            url = url,
+                            isLoading = true,
+                            progress = 10,
+                            lastError = null,
+                            lastErrorCode = 0,
+                            lastErrorUrl = null,
+                        )
+                    }
+                }
+
+                override fun onDocumentAvailable(browser: CefriumBrowser) {
+                    ensureScrollObserver(browser)
+                    scheduleThemeColorExtraction(browser, allowNull = false)
+                    val docUrl = runCatching { browser.url }.getOrNull().orEmpty()
+                    if (docUrl.isNotEmpty() && docUrl != lastCosmeticUrl) {
+                        lastCosmeticUrl = docUrl
+                        applyCosmeticFiltering(browser, includeGenericScan = false)
+                    }
                 }
 
                 override fun onLoadingStateChanged(
                     browser: CefriumBrowser,
-                    isLoading: Boolean,
+                    loading: Boolean,
                     canGoBack: Boolean,
                     canGoForward: Boolean,
                 ) {
                     _state.update {
                         it.copy(
-                            isLoading = isLoading,
+                            isLoading = loading,
+                            progress = if (loading) it.progress.coerceAtLeast(10) else 100,
                             canGoBack = canGoBack,
                             canGoForward = canGoForward,
                             blockedCount = runCatching { browser.blockedCount }.getOrDefault(it.blockedCount),
                         )
                     }
+                    if (!loading) {
+                        ensureScrollObserver(browser)
+                        val url = runCatching { browser.url }.getOrNull().orEmpty()
+                        scheduleThemeColorPasses(browser, url)
+                        applyCosmeticFiltering(browser, includeGenericScan = true)
+                    }
                 }
 
-                override fun onProgressChanged(browser: CefriumBrowser, progress: Int) {
-                    _state.update { it.copy(progress = progress.coerceIn(0, 100)) }
+                override fun onProgressChanged(browser: CefriumBrowser, percent: Int) {
+                    _state.update { it.copy(progress = percent.coerceIn(0, 100)) }
                 }
 
                 override fun onLoadError(browser: CefriumBrowser, error: CefriumLoadError) {
-                    _state.update { it.copy(isLoading = false, lastError = error.toString()) }
+                    val code = error.errorCode
+                    // Ignore benign abort (-3 ERR_ABORTED) triggered by redirects or user stop.
+                    if (code == ERR_ABORTED) return
+                    val message = error.description?.takeIf { it.isNotBlank() }
+                        ?: "Check your connection and try again."
+                    _state.update {
+                        it.copy(
+                            isLoading = false,
+                            progress = 100,
+                            lastError = message,
+                            lastErrorCode = code,
+                            lastErrorUrl = error.failedUrl,
+                        )
+                    }
+                }
+
+                override fun onSslError(
+                    browser: CefriumBrowser,
+                    error: CefriumSslError,
+                    callback: CefriumBrowser.SslErrorCallback,
+                ) {
+                    val d = activeDelegate()
+                    if (d != null) {
+                        runOnMain { d.onSslError(this@SoodohTabSession, error, callback) }
+                    } else {
+                        callback.cancel()
+                    }
                 }
 
                 override fun onRenderProcessTerminated(
@@ -278,8 +435,6 @@ class SoodohTabSession(
                     errorCode: Int,
                 ) {
                     if (!isForeground) {
-                        // Background tab renderer was reaped (e.g. Android OOM killer):
-                        // hibernate cleanly so it restores automatically when focused.
                         hibernate()
                         SoodohEngine.reapIdleRenderers()
                         return
@@ -288,11 +443,17 @@ class SoodohTabSession(
                     val now = SystemClock.elapsedRealtime()
                     if (now - lastAutoRecoveryAtMs > CRASH_RECOVERY_COOLDOWN_MS) {
                         lastAutoRecoveryAtMs = now
-                        _state.update { it.copy(isLoading = true, lastError = null) }
+                        _state.update {
+                            it.copy(isLoading = true, lastError = null, lastErrorCode = 0, lastErrorUrl = null)
+                        }
                         runOnMain { browser.reload() }
                     } else {
                         _state.update {
-                            it.copy(isLoading = false, lastError = "Renderer terminated: $status ($errorCode)")
+                            it.copy(
+                                isLoading = false,
+                                lastError = "Renderer terminated: $status ($errorCode)",
+                                lastErrorCode = errorCode,
+                            )
                         }
                     }
                 }
@@ -305,15 +466,39 @@ class SoodohTabSession(
                     _state.update { it.copy(title = title) }
                 }
 
+                override fun onFaviconUrlsChanged(browser: CefriumBrowser, urls: List<String>) {
+                    activeDelegate()?.let { d ->
+                        runOnMain { d.onFaviconUrlsChanged(this@SoodohTabSession, urls) }
+                    }
+                    val pageHost = extractCleanHost(_state.value.url.ifBlank { runCatching { browser.url }.getOrNull().orEmpty() })
+                    if (pageHost.isBlank() || urls.isEmpty()) return
+                    val candidate = urls.firstOrNull {
+                        it.startsWith("https://") || it.startsWith("http://")
+                    } ?: return
+                    runCatching {
+                        browser.downloadImage(candidate, 64) { _, bmp ->
+                            if (bmp != null && !bmp.isRecycled) {
+                                FaviconCache.put(pageHost, bmp)
+                            }
+                        }
+                    }
+                }
+
                 override fun onFullscreenChanged(browser: CefriumBrowser, fullscreen: Boolean) {
                     _state.update { it.copy(isFullscreen = fullscreen) }
                 }
 
-                override fun onFindResult(
-                    browser: CefriumBrowser,
-                    activeMatchOrdinal: Int,
-                    numberOfMatches: Int,
-                ) = Unit
+                override fun onFindResult(browser: CefriumBrowser, activeMatch: Int, matches: Int) {
+                    activeDelegate()?.let { d ->
+                        runOnMain {
+                            d.onFindResult(
+                                this@SoodohTabSession,
+                                if (matches > 0) activeMatch else 0,
+                                matches,
+                            )
+                        }
+                    }
+                }
 
                 override fun onPermissionRequest(
                     browser: CefriumBrowser,
@@ -327,11 +512,25 @@ class SoodohTabSession(
                     }
                 }
 
+                override fun onPermissionRequestCanceled(
+                    browser: CefriumBrowser,
+                    request: CefriumPermissionRequest,
+                ) {
+                    activeDelegate()?.let { d ->
+                        runOnMain { d.onPermissionRequestCanceled(this@SoodohTabSession, request) }
+                    }
+                }
+
                 override fun onShowFileChooser(
                     browser: CefriumBrowser,
                     params: CefriumFileChooserParams,
                     callback: CefriumFileChooserCallback,
                 ): Boolean = false
+
+                override fun onContextMenu(browser: CefriumBrowser, menu: CefriumContextMenu): Boolean {
+                    val d = activeDelegate() ?: return false
+                    return d.onContextMenuRequest(this@SoodohTabSession, menu)
+                }
 
                 override fun onJsDialog(
                     browser: CefriumBrowser,
@@ -351,12 +550,24 @@ class SoodohTabSession(
                     return true
                 }
 
+                override fun onBeforeUnloadDialog(
+                    browser: CefriumBrowser,
+                    message: String,
+                    isReload: Boolean,
+                    callback: CefriumBrowser.JsDialogCallback,
+                ): Boolean {
+                    val d = activeDelegate() ?: return false
+                    return d.onBeforeUnloadDialog(this@SoodohTabSession, message, isReload, callback)
+                }
+
                 override fun onCreateWindow(
                     browser: CefriumBrowser,
                     popupBrowser: CefriumBrowser,
                     targetUrl: String,
                     userGesture: Boolean,
                 ): Boolean {
+                    // Always close the engine-created popup browser since Soodoh manages tabs explicitly.
+                    runCatching { popupBrowser.close() }
                     if (targetUrl.isBlank()) return true
                     val handled = activeDelegate()?.onCreateWindow(this@SoodohTabSession, targetUrl, userGesture) == true
                     if (!handled) {
@@ -366,23 +577,6 @@ class SoodohTabSession(
                 }
             },
         )
-
-        @Suppress("DEPRECATION")
-        b.setSslErrorHandler { url, errorCode, callback ->
-            val d = activeDelegate()
-            if (d != null) {
-                runOnMain { d.onSslError(this@SoodohTabSession, url, errorCode, callback) }
-            } else {
-                callback.cancel()
-            }
-        }
-
-        @Suppress("DEPRECATION")
-        b.setOnContextMenuListener { linkUrl, srcUrl ->
-            activeDelegate()?.let { d ->
-                runOnMain { d.onContextMenu(this@SoodohTabSession, linkUrl, srcUrl) }
-            }
-        }
 
         b.setDownloadClient(
             object : CefriumDownloadClient {
@@ -405,19 +599,21 @@ class SoodohTabSession(
                     val dest = if (directWritable) {
                         uniqueFile(publicDownloads, safeName)
                     } else {
-                        // Stage only during transfer, then move straight into MediaStore.Downloads
-                        // (public /sdcard/Download) and delete temp file on completion.
                         val stageDir = File(act?.cacheDir ?: return callback.cancel(), "dl_stage").apply { mkdirs() }
                         val staged = uniqueFile(stageDir, safeName)
                         stagedDownloads[staged.absolutePath] = safeName
                         staged
                     }
 
+                    lastDownloadPercent[item.id] = 0
                     callback.allow(dest.absolutePath)
                     runOnMain {
                         val d = activeDelegate()
                         if (d != null) {
-                            d.onDownloadEvent(this@SoodohTabSession, DownloadEvent.Started(safeName, item.url))
+                            d.onDownloadEvent(
+                                this@SoodohTabSession,
+                                DownloadEvent.Started(item.id, safeName, item.url, item.totalBytes),
+                            )
                         } else {
                             act?.let { Toast.makeText(it, "Downloading $safeName", Toast.LENGTH_SHORT).show() }
                         }
@@ -425,7 +621,58 @@ class SoodohTabSession(
                 }
 
                 override fun onDownloadUpdated(browser: CefriumBrowser, item: CefriumBrowser.DownloadItem) {
-                    if (!item.isComplete) return
+                    val fileName = item.suggestedName?.takeIf { it.isNotBlank() }
+                        ?: item.fullPath?.let { File(it).name }
+                        ?: "download"
+
+                    if (item.isCanceled) {
+                        lastDownloadPercent.remove(item.id)
+                        item.fullPath?.let { stagedDownloads.remove(it) }
+                        runOnMain {
+                            activeDelegate()?.onDownloadEvent(
+                                this@SoodohTabSession,
+                                DownloadEvent.Canceled(item.id, fileName, item.url),
+                            )
+                        }
+                        return
+                    }
+
+                    if (item.isInterrupted) {
+                        lastDownloadPercent.remove(item.id)
+                        item.fullPath?.let { stagedDownloads.remove(it) }
+                        val reason = item.interruption?.name ?: "Interrupted"
+                        runOnMain {
+                            activeDelegate()?.onDownloadEvent(
+                                this@SoodohTabSession,
+                                DownloadEvent.Failed(item.id, fileName, item.url, reason),
+                            )
+                        }
+                        return
+                    }
+
+                    if (!item.isComplete) {
+                        val pct = item.percentComplete.coerceIn(0, 100)
+                        val prevPct = lastDownloadPercent[item.id] ?: -1
+                        if (pct != prevPct && (pct - prevPct >= 5 || pct == 100 || prevPct < 0)) {
+                            lastDownloadPercent[item.id] = pct
+                            runOnMain {
+                                activeDelegate()?.onDownloadEvent(
+                                    this@SoodohTabSession,
+                                    DownloadEvent.Progress(
+                                        id = item.id,
+                                        fileName = fileName,
+                                        url = item.url,
+                                        receivedBytes = item.receivedBytes,
+                                        totalBytes = item.totalBytes,
+                                        percentComplete = pct,
+                                    ),
+                                )
+                            }
+                        }
+                        return
+                    }
+
+                    lastDownloadPercent.remove(item.id)
                     val act = attachedActivity?.get()
                     val fullPath = item.fullPath ?: return
                     val stagedName = stagedDownloads.remove(fullPath)
@@ -440,7 +687,7 @@ class SoodohTabSession(
                                     if (d != null) {
                                         d.onDownloadEvent(
                                             this@SoodohTabSession,
-                                            DownloadEvent.Completed(stagedName, published),
+                                            DownloadEvent.Completed(item.id, stagedName, item.url, published, item.totalBytes),
                                         )
                                     } else {
                                         attachedActivity?.get()?.let {
@@ -450,20 +697,22 @@ class SoodohTabSession(
                                 } else {
                                     d?.onDownloadEvent(
                                         this@SoodohTabSession,
-                                        DownloadEvent.Failed(stagedName, "Could not save to Downloads"),
+                                        DownloadEvent.Failed(item.id, stagedName, item.url, "Could not save to Downloads"),
                                     )
                                 }
                             }
                         }
                     } else {
-                        val fileName = item.suggestedName ?: File(fullPath).name
                         act?.applicationContext?.let { ctx ->
                             MediaScannerConnection.scanFile(ctx, arrayOf(fullPath), null, null)
                         }
                         runOnMain {
                             val d = activeDelegate()
                             if (d != null) {
-                                d.onDownloadEvent(this@SoodohTabSession, DownloadEvent.Completed(fileName, fullPath))
+                                d.onDownloadEvent(
+                                    this@SoodohTabSession,
+                                    DownloadEvent.Completed(item.id, fileName, item.url, fullPath, item.totalBytes),
+                                )
                             } else {
                                 act?.let { Toast.makeText(it, "Downloaded $fileName", Toast.LENGTH_SHORT).show() }
                             }
@@ -524,7 +773,9 @@ class SoodohTabSession(
     fun loadUrl(url: String, headers: Map<String, String>? = null) {
         val target = url.trim()
         if (target.isEmpty()) return
-        _state.update { it.copy(url = target) }
+        _state.update {
+            it.copy(url = target, lastError = null, lastErrorCode = 0, lastErrorUrl = null)
+        }
         val b = browser
         if (b != null) {
             runOnMain {
@@ -545,13 +796,20 @@ class SoodohTabSession(
         }
     }
 
-    fun reload() = runOnMain { browser?.reload() }
+    fun reload() = runOnMain {
+        _state.update { it.copy(lastError = null, lastErrorCode = 0, lastErrorUrl = null) }
+        browser?.reload()
+    }
 
     fun stopLoading() = runOnMain { browser?.stopLoading() }
 
+    fun canGoBack(): Boolean = browser?.let { runCatching { it.canGoBack() }.getOrDefault(false) } ?: false
+
+    fun canGoForward(): Boolean = browser?.let { runCatching { it.canGoForward() }.getOrDefault(false) } ?: false
+
     fun goBack(): Boolean {
         val b = browser ?: return false
-        return if (b.canGoBack()) {
+        return if (runCatching { b.canGoBack() }.getOrDefault(false)) {
             runOnMain { b.goBack() }
             true
         } else {
@@ -561,7 +819,7 @@ class SoodohTabSession(
 
     fun goForward(): Boolean {
         val b = browser ?: return false
-        return if (b.canGoForward()) {
+        return if (runCatching { b.canGoForward() }.getOrDefault(false)) {
             runOnMain { b.goForward() }
             true
         } else {
@@ -650,7 +908,7 @@ class SoodohTabSession(
     fun onResume() = runOnMain { browser?.onResume() }
 
     internal fun applyAdBlock(enabled: Boolean) {
-        runOnMain { browser?.setAdBlockEnabled(enabled) }
+        runOnMain { browser?.setAdBlockEnabled(enabled && !RustAdBlockNative.isLibraryLoaded) }
     }
 
     internal fun applyDarkMode(enabled: Boolean) {
@@ -658,10 +916,11 @@ class SoodohTabSession(
         runOnMain {
             browser?.setDarkMode(enabled)
             browser?.setBackgroundColor(if (enabled) cfg.darkSurfaceColor else cfg.lightSurfaceColor)
+            browser?.let { scheduleThemeColorExtraction(it, allowNull = false) }
         }
     }
 
-    internal fun applyDesktopMode(enabled: Boolean, reload: Boolean = true) {
+    fun applyDesktopMode(enabled: Boolean, reload: Boolean = true) {
         _state.update { it.copy(desktopMode = enabled) }
         runOnMain {
             browser?.setUserAgentOverride(if (enabled) DESKTOP_USER_AGENT else "")
@@ -669,8 +928,103 @@ class SoodohTabSession(
         }
     }
 
+    internal fun ensureScrollObserver(b: CefriumBrowser? = browser) {
+        if (b == null) return
+        runCatching {
+            val wc = webContentsMethod?.invoke(b) as? WebContents ?: return
+            if (wc === attachedWebContents && attachedGestureListener != null) return
+            detachScrollObserver()
+            val manager = GestureListenerManager.fromWebContents(wc) ?: return
+            val listener = object : GestureStateListener() {
+                private fun maxScrollY(): Int {
+                    val rc = RenderCoordinates.fromWebContents(wc) ?: return 0
+                    return rc.maxVerticalScrollPixInt.coerceAtLeast(0)
+                }
+
+                private fun currentScrollY(fallback: Int): Int {
+                    val rc = RenderCoordinates.fromWebContents(wc) ?: return fallback
+                    return rc.scrollYPixInt.coerceAtLeast(0)
+                }
+
+                override fun onTouchDown() {
+                    compositorMovedThisGesture = false
+                }
+
+                override fun onScrollStarted(scrollOffsetY: Int, scrollExtentY: Int, isDirectionUp: Boolean) {
+                    rootScrollActive = true
+                    val maxY = maxScrollY()
+                    val y = currentScrollY(scrollOffsetY)
+                    activeDelegate()?.onScrollStarted(this@SoodohTabSession, y, maxY)
+                }
+
+                override fun onScrollOffsetOrExtentChanged(scrollOffsetY: Int, scrollExtentY: Int) {
+                    val maxY = maxScrollY()
+                    val y = currentScrollY(scrollOffsetY)
+                    if (y > 0) compositorMovedThisGesture = true
+                    val active = rootScrollActive || runCatching {
+                        manager.isScrollInProgress || manager.hasActiveFlingScroll()
+                    }.getOrDefault(false)
+                    activeDelegate()?.onScrollOffsetChanged(this@SoodohTabSession, y, maxY, active)
+                }
+
+                override fun onFlingStartGesture(scrollOffsetY: Int, scrollExtentY: Int, isDirectionUp: Boolean) {
+                    compositorMovedThisGesture = true
+                    val maxY = maxScrollY()
+                    val y = currentScrollY(scrollOffsetY)
+                    activeDelegate()?.onFlingStarted(this@SoodohTabSession, y, maxY)
+                }
+
+                override fun onFlingEndGesture(scrollOffsetY: Int, scrollExtentY: Int) {
+                    rootScrollActive = false
+                    val maxY = maxScrollY()
+                    val y = currentScrollY(scrollOffsetY)
+                    activeDelegate()?.onScrollEnded(this@SoodohTabSession, y, maxY)
+                }
+
+                override fun onScrollEnded(scrollOffsetY: Int, scrollExtentY: Int) {
+                    rootScrollActive = false
+                    val maxY = maxScrollY()
+                    val y = currentScrollY(scrollOffsetY)
+                    activeDelegate()?.onScrollEnded(this@SoodohTabSession, y, maxY)
+                }
+
+                override fun onDestroyed() {
+                    detachScrollObserver()
+                }
+            }
+            // ALL_UPDATES (2) is required; the 1-arg addListener defaults to NONE (0) and suppresses offsets.
+            manager.addListener(listener, RootScrollOffsetUpdateFrequency.ALL_UPDATES)
+            attachedWebContents = wc
+            attachedGestureManager = manager
+            attachedGestureListener = listener
+        }
+    }
+
+    private fun detachScrollObserver() {
+        val manager = attachedGestureManager
+        val listener = attachedGestureListener
+        if (manager != null && listener != null) {
+            runCatching { manager.removeListener(listener) }
+        }
+        attachedGestureManager = null
+        attachedGestureListener = null
+        attachedWebContents = null
+        rootScrollActive = false
+    }
+
+    /** True when the current webpage's root document has vertical scroll room. */
+    internal fun isRootScrollable(): Boolean {
+        val wc = attachedWebContents ?: return false
+        return runCatching {
+            val rc = RenderCoordinates.fromWebContents(wc) ?: return false
+            rc.maxVerticalScrollPixInt > 16
+        }.getOrDefault(false)
+    }
+
     internal fun hibernate() {
         runOnMain {
+            cancelPendingThemeExtractions()
+            detachScrollObserver()
             val b = browser ?: return@runOnMain
             if (runCatching { b.isPlayingAudio }.getOrDefault(false)) return@runOnMain
             val bytes = runCatching { b.serializeNavigationState() }.getOrNull()
@@ -701,6 +1055,8 @@ class SoodohTabSession(
 
     fun close() {
         runOnMain {
+            cancelPendingThemeExtractions()
+            detachScrollObserver()
             runCatching { browser?.close() }
             browser = null
             lastBackgroundedAtMs = 0L
@@ -710,6 +1066,15 @@ class SoodohTabSession(
 
     companion object {
         private const val CRASH_RECOVERY_COOLDOWN_MS = 10_000L
+        private const val ERR_ABORTED = -3
+
+        private val webContentsMethod by lazy {
+            runCatching {
+                CefriumBrowser::class.java.getDeclaredMethod("webContents").apply {
+                    isAccessible = true
+                }
+            }.getOrNull()
+        }
 
         private val INTERNAL_WEB_SCHEMES = setOf(
             "http",
@@ -726,5 +1091,159 @@ class SoodohTabSession(
 
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+
+        private fun buildThemeColorJs(appIsDark: Boolean): String = """
+            (function() {
+              try {
+                var c = document.createElement('canvas');
+                c.width = 1; c.height = 1;
+                var ctx = c.getContext('2d');
+                function toRgba(cssColor) {
+                  if (!cssColor || cssColor === 'transparent' || cssColor === 'initial' || cssColor === 'inherit') return null;
+                  ctx.clearRect(0, 0, 1, 1);
+                  ctx.fillStyle = 'rgba(0,0,0,0)';
+                  ctx.fillStyle = cssColor;
+                  ctx.fillRect(0, 0, 1, 1);
+                  var d = ctx.getImageData(0, 0, 1, 1).data;
+                  return [d[0], d[1], d[2], d[3] / 255];
+                }
+                function toHex(rgba) {
+                  function h(n) { return ('0' + Math.max(0, Math.min(255, Math.round(n))).toString(16)).slice(-2); }
+                  return '#' + h(rgba[0]) + h(rgba[1]) + h(rgba[2]);
+                }
+                function blend(fg, bg) {
+                  var a = fg[3];
+                  return [
+                    fg[0] * a + bg[0] * (1 - a),
+                    fg[1] * a + bg[1] * (1 - a),
+                    fg[2] * a + bg[2] * (1 - a),
+                    1
+                  ];
+                }
+                function compositedBg(el, base) {
+                  var chain = [];
+                  var cur = el;
+                  while (cur && cur.nodeType === 1) {
+                    var bg = window.getComputedStyle(cur).backgroundColor;
+                    var rgba = toRgba(bg);
+                    if (rgba && rgba[3] > 0.02) {
+                      chain.push(rgba);
+                      if (rgba[3] >= 0.99) break;
+                    }
+                    cur = cur.parentElement;
+                  }
+                  var acc = base;
+                  for (var i = chain.length - 1; i >= 0; i--) {
+                    acc = blend(chain[i], acc);
+                  }
+                  return chain.length > 0 ? acc : null;
+                }
+                function effectiveBase() {
+                  var dark = ${if (appIsDark) "true" else "false"};
+                  var cs = (window.getComputedStyle(document.documentElement).colorScheme || '').toLowerCase();
+                  if (dark && cs.indexOf('dark') !== -1) return [18, 18, 18, 1];
+                  return [255, 255, 255, 1];
+                }
+                var dark = ${if (appIsDark) "true" else "false"} || (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+                var metas = document.querySelectorAll('meta[name="theme-color"]');
+                var fallbackMeta = null;
+                for (var i = 0; i < metas.length; i++) {
+                  var m = metas[i];
+                  var content = (m.getAttribute('content') || '').trim();
+                  if (!content) continue;
+                  var media = (m.getAttribute('media') || '').trim().toLowerCase();
+                  if (!media) {
+                    if (!fallbackMeta) fallbackMeta = content;
+                  } else {
+                    var wantsDark = media.indexOf('dark') !== -1;
+                    var wantsLight = media.indexOf('light') !== -1;
+                    if ((dark && wantsDark) || (!dark && wantsLight)) {
+                      var parsedM = toRgba(content);
+                      if (parsedM && parsedM[3] > 0.2) return toHex(blend(parsedM, effectiveBase()));
+                    } else if (!wantsDark && !wantsLight && window.matchMedia && window.matchMedia(media).matches) {
+                      var parsedMQ = toRgba(content);
+                      if (parsedMQ && parsedMQ[3] > 0.2) return toHex(blend(parsedMQ, effectiveBase()));
+                    }
+                  }
+                }
+                if (fallbackMeta) {
+                  var parsedFM = toRgba(fallbackMeta);
+                  if (parsedFM && parsedFM[3] > 0.2) return toHex(blend(parsedFM, effectiveBase()));
+                }
+                var base = effectiveBase();
+                var vw = window.innerWidth || document.documentElement.clientWidth || 360;
+                var samples = [
+                  [vw * 0.12, 2],
+                  [vw * 0.50, 2],
+                  [vw * 0.88, 2],
+                  [vw * 0.50, 14]
+                ];
+                var counts = {};
+                var bestHex = null;
+                var bestCount = 0;
+                for (var s = 0; s < samples.length; s++) {
+                  var el = document.elementFromPoint(samples[s][0], samples[s][1]);
+                  if (!el) continue;
+                  var col = compositedBg(el, base);
+                  if (col) {
+                    var hx = toHex(col);
+                    counts[hx] = (counts[hx] || 0) + 1;
+                    if (counts[hx] > bestCount) {
+                      bestCount = counts[hx];
+                      bestHex = hx;
+                    }
+                  }
+                }
+                if (bestHex) return bestHex;
+                var targets = [
+                  document.querySelector('[role="banner"]'),
+                  document.querySelector('header'),
+                  document.querySelector('nav'),
+                  document.body,
+                  document.documentElement
+                ];
+                for (var j = 0; j < targets.length; j++) {
+                  var t = targets[j];
+                  if (!t) continue;
+                  var tCol = compositedBg(t, base);
+                  if (tCol) return toHex(tCol);
+                }
+                return toHex(base);
+              } catch (e) {}
+              return '';
+            })();
+        """.trimIndent()
+
+        private fun parseCssColorToArgb(raw: String?): Int? {
+            if (raw.isNullOrBlank()) return null
+            val cleaned = raw.trim().trim('"', '\'').lowercase()
+            if (cleaned.isEmpty() || cleaned == "null" || cleaned == "transparent") return null
+            return runCatching {
+                when {
+                    cleaned.startsWith("#") -> {
+                        val hex = cleaned.removePrefix("#")
+                        val full = when (hex.length) {
+                            3 -> "FF${hex[0]}${hex[0]}${hex[1]}${hex[1]}${hex[2]}${hex[2]}"
+                            6 -> "FF$hex"
+                            8 -> hex.substring(6, 8) + hex.substring(0, 6)
+                            else -> return null
+                        }
+                        android.graphics.Color.parseColor("#$full")
+                    }
+                    cleaned.startsWith("rgb") -> {
+                        val inner = cleaned.substringAfter('(').substringBefore(')')
+                        val parts = inner.split(',', '/', ' ').map { it.trim() }.filter { it.isNotEmpty() }
+                        if (parts.size < 3) return null
+                        val r = parts[0].toFloat().toInt().coerceIn(0, 255)
+                        val g = parts[1].toFloat().toInt().coerceIn(0, 255)
+                        val b = parts[2].toFloat().toInt().coerceIn(0, 255)
+                        val a = if (parts.size >= 4) parts[3].toFloat().coerceIn(0f, 1f) else 1f
+                        if (a < 0.85f) return null
+                        android.graphics.Color.argb(255, r, g, b)
+                    }
+                    else -> android.graphics.Color.parseColor(cleaned)
+                }
+            }.getOrNull()
+        }
     }
 }

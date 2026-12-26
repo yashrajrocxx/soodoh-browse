@@ -25,7 +25,7 @@ data class SoodohEngineConfig(
     val networkTimeQueriesEnabled: Boolean = false,
     /** Disable Widevine DRM preprovisioning at startup to cut cold-start latency. */
     val drmPreprovisioningAtStartupEnabled: Boolean = false,
-    /** Enable Chrome DevTools remote debugging only in debug builds. */
+    /** Enable remote debugging only in debug builds. */
     val remoteDebuggingEnabled: Boolean = BuildConfig.DEBUG,
     /** Automatic DNS-over-HTTPS upgrade when supported by the network. */
     val secureDnsMode: CefriumSecureDnsMode = CefriumSecureDnsMode.AUTOMATIC,
@@ -75,20 +75,28 @@ data class SoodohEngineConfig(
 ) {
     companion object {
         /**
-         * Auto-tunes renderer and browser pool caps based on the device's RAM class.
+         * Auto-tunes renderer and browser pool caps based on the device's RAM class and total memory.
          */
         fun forDevice(context: Context): SoodohEngineConfig {
             val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             val lowRam = am?.isLowRamDevice == true
-            return if (lowRam) {
-                SoodohEngineConfig(
+            val memInfo = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(memInfo)
+            val totalBytes = memInfo.totalMem
+            return when {
+                lowRam || (totalBytes in 1L..(3L * 1024L * 1024L * 1024L)) -> SoodohEngineConfig(
                     maxLiveBrowsers = 2,
                     rendererProcessLimit = 2,
                     diskCacheSizeBytes = 25L * 1024L * 1024L,
                     mediaCacheSizeBytes = 10L * 1024L * 1024L,
                 )
-            } else {
-                SoodohEngineConfig()
+                totalBytes in 1L..(5L * 1024L * 1024L * 1024L) -> SoodohEngineConfig(
+                    maxLiveBrowsers = 3,
+                    rendererProcessLimit = 2,
+                    diskCacheSizeBytes = 36L * 1024L * 1024L,
+                    mediaCacheSizeBytes = 14L * 1024L * 1024L,
+                )
+                else -> SoodohEngineConfig()
             }
         }
     }

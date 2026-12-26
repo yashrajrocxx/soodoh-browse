@@ -31,6 +31,7 @@ enum class TabHibernationTimeout(
 object SoodohPreferences {
     private const val PREFS_NAME = "soodoh_browser_prefs"
     private const val KEY_AD_BLOCK = "ad_block_enabled"
+    private const val KEY_BLOCK_3P_COOKIES = "block_third_party_cookies"
     private const val KEY_DARK_MODE_WEB = "dark_mode_websites"
     private const val KEY_DESKTOP_DEFAULT = "desktop_site_default"
     private const val KEY_TAB_HIBERNATION_TIMEOUT = "tab_hibernation_timeout"
@@ -40,6 +41,9 @@ object SoodohPreferences {
 
     private val _adBlockEnabled = MutableStateFlow(true)
     val adBlockEnabled: StateFlow<Boolean> = _adBlockEnabled.asStateFlow()
+
+    private val _blockThirdPartyCookies = MutableStateFlow(true)
+    val blockThirdPartyCookies: StateFlow<Boolean> = _blockThirdPartyCookies.asStateFlow()
 
     /** `null` means inherit system night mode (`prefers-color-scheme`). */
     private val _darkModeWebsites = MutableStateFlow<Boolean?>(null)
@@ -58,6 +62,7 @@ object SoodohPreferences {
             val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             prefs = sp
             _adBlockEnabled.value = sp.getBoolean(KEY_AD_BLOCK, true)
+            _blockThirdPartyCookies.value = sp.getBoolean(KEY_BLOCK_3P_COOKIES, true)
             _darkModeWebsites.value = if (sp.contains(KEY_DARK_MODE_WEB)) {
                 sp.getBoolean(KEY_DARK_MODE_WEB, false)
             } else {
@@ -80,13 +85,22 @@ object SoodohPreferences {
 
     fun setAdBlockEnabled(context: Context, enabled: Boolean) {
         init(context)
+        if (_adBlockEnabled.value == enabled) return
         prefs?.edit()?.putBoolean(KEY_AD_BLOCK, enabled)?.apply()
         _adBlockEnabled.value = enabled
-        SoodohEngine.applyGlobalAdBlock(enabled)
+        SoodohEngine.applyGlobalAdBlock(enabled, context.applicationContext)
+    }
+
+    fun setBlockThirdPartyCookies(context: Context, enabled: Boolean) {
+        init(context)
+        if (_blockThirdPartyCookies.value == enabled) return
+        prefs?.edit()?.putBoolean(KEY_BLOCK_3P_COOKIES, enabled)?.apply()
+        _blockThirdPartyCookies.value = enabled
     }
 
     fun setDarkModeWebsites(context: Context, enabled: Boolean?) {
         init(context)
+        if (_darkModeWebsites.value == enabled) return
         prefs?.edit()?.apply {
             if (enabled == null) remove(KEY_DARK_MODE_WEB) else putBoolean(KEY_DARK_MODE_WEB, enabled)
         }?.apply()
@@ -96,6 +110,7 @@ object SoodohPreferences {
 
     fun setDesktopSiteDefault(context: Context, enabled: Boolean) {
         init(context)
+        if (_desktopSiteDefault.value == enabled) return
         prefs?.edit()?.putBoolean(KEY_DESKTOP_DEFAULT, enabled)?.apply()
         _desktopSiteDefault.value = enabled
         SoodohEngine.applyGlobalDesktopMode(enabled)
@@ -103,6 +118,7 @@ object SoodohPreferences {
 
     fun setTabHibernationTimeout(context: Context, timeout: TabHibernationTimeout) {
         init(context)
+        if (_tabHibernationTimeout.value == timeout) return
         prefs?.edit()?.putString(KEY_TAB_HIBERNATION_TIMEOUT, timeout.key)?.apply()
         _tabHibernationTimeout.value = timeout
         SoodohEngine.scheduleIdleHibernationSweep()
