@@ -6,7 +6,7 @@
     pure <strong>Jetpack Compose</strong> UI, and native Rust <strong>adblock-rust</strong> content blocking.
   </p>
   <p>
-    <strong>v0.1-beta</strong> &middot; Android 10+ (<code>arm64-v8a</code>) &middot; Zero Android <code>WebView</code>
+    <strong>v0.2-beta</strong> &middot; Android 10+ (<code>arm64-v8a</code>) &middot; Zero Android <code>WebView</code>
   </p>
 </div>
 
@@ -16,20 +16,46 @@
 
 `soodoh-browse` runs a **full Chromium 158 rendering engine** embedded through **Cefrium 0.23.0** (`minSdk 29`, `targetSdk 37`, `arm64-v8a` only). It does **not** use Gecko and does **not** use Android System `WebView`.
 
-## Key Features
+## What's New in v0.2-beta
+
+- **Android Custom Tabs and standalone link viewer (`LinkViewerActivity` + `SoodohCustomTabsService`)**:
+  - Advertises `android.support.customtabs.action.CustomTabsService` (`ColorSchemeCustomization` and `NavBarColorCustomization`) and `android.intent.category.APP_BROWSER` on `MainActivity`.
+  - Pre-warms Chromium (`warmup`) and preconnects URLs (`mayLaunchUrl`) for host apps, reports navigation lifecycle events, honors host toolbar and navigation bar colors, and supports draggable Partial Custom Tabs.
+  - Uses an isolated `taskAffinity=""` with `excludeFromRecents="true"` and `autoRemoveFromRecents="true"` so external `ACTION_VIEW` links stay out of Recents when a caller sends `FLAG_ACTIVITY_NEW_TASK`, while Custom Tab launches without `FLAG_ACTIVITY_NEW_TASK` embed directly inside the caller's task.
+  - Added one-tap handoff to `MainActivity` (`Open in soodoh-browse`) and direct handoff to the Downloads panel from completed download banners.
+- **Multi-threaded download manager (`SoodohDownloadManager`)**:
+  - Parallel HTTP `Range` downloads with selectable `1x / 2x / 4x / 8x` connections (default `4x`), single-stream fallback, chunk resume metadata, smoothed speed, ETA, active thread count, Pause / Resume / Retry / Cancel / Remove / Open / Share actions, and `MediaStore.Downloads` + `FileProvider` output.
+  - Cookies, `Referer`, and desktop/mobile `User-Agent` headers are forwarded from the active Chromium profile.
+- **Popup and redirect fix**:
+  - Real `popupBrowser` instances from `onCreateWindow` are now adopted directly into the new tab session instead of closing and re-navigating, preserving `window.opener` and redirect/sign-in chains without duplicating pages on the opener tab.
+  - Added URL deduplication against rapid duplicate popup fires and deferred native browser teardown/renderer reaping by `220 ms` + `120 ms` so closing tabs to Home stays smooth.
+- **Redesigned Tab Manager (`VerticalTabSwitcher`)**:
+  - 2-column domain-tinted card grid with centered favicon wells, active accent ring, inline loading hairline, pinned tab chip strip, swipe-left/right to close, inline `Close all` confirmation, Archive button, search bar when more than 6 tabs are open, and a floating `+ New tab` / `Private` dock.
+- **Shared folder-first Bookmarks and Speeddials (`FolderCollectionSheet`)**:
+  - Both **Bookmarks** and **Speeddials** now share the same calm monochrome folder cards (removed the loud orange active border/dot), vertical drag-and-drop reordering with zero up/down chevron icons, inline rename, inline delete confirmation, top-left Back button, and system Back gesture support when drilled into a folder.
+  - Bookmarks support custom folders (with backwards-compatible JSON persistence) plus direct root bookmarks when you do not want a folder.
+  - Single compact **`+`** button in both headers: **Bookmarks** root opens an anchored `Add bookmark` / `New folder` dropdown, and **Speeddials** root toggles a collapsible inline folder form.
+  - Added one-tap **`Bookmark <site>`** and **`Add <site> to Speeddials`** rows (with expandable folder picker chips) when browsing a webpage.
+  - Removed the redundant floating `+ Add` pill from the Speed Dial homepage.
+- **Redesigned 3-dot bottom sheet**:
+  - Grouped tonal cards for both Home and websites: 3-tile quick row (`New tab`, `Private`, `Shortcut`) on Home, 5-button navigation bar (`Back`, `Forward`, `Reload`, `Bookmark`, `Share`) + page controls on websites, unified **Library** card (`All tabs`, `Bookmarks`, `History`, `Downloads`, `Speeddials`), and **Appearance / Settings** card.
+  - Downloads badge tracks real active and saved items from `SoodohDownloadManager`.
+- **History upgrades**:
+  - Search/filter input, **Today / Yesterday / Earlier** grouping, and an anchored **Clear** time-range dropdown (`Last 1 hour`, `Last 24 hours`, `Last 2 days`, `Last 7 days`, `All time`).
+- **Pull-to-refresh, fullscreen video, share sheet, and gesture polish**:
+  - Fixed pull-to-refresh after diagnosing Chromium 158 terminating `OverscrollRefreshHandler.pull()` early at `~26 DIP`: pull-to-refresh now responds immediately from the top edge (including while loading) with an `88.dp` arming threshold, `tanh` rubber-band damping, haptic tick, slide-back cancel, and reliable reload on `ACTION_UP`.
+  - Wired `onFullscreenChanged` from `CefriumChromeClient` to `MainActivity` and `LinkViewerActivity`: fullscreen videos hide browser chrome, rounded corners, and system bars, rotate with `SCREEN_ORIENTATION_SENSOR_LANDSCAPE`, and exit cleanly on Back.
+  - Fixed blank background behind the Android Share Sheet by removing `FLAG_ACTIVITY_NEW_TASK` from Activity-launched choosers and deferring `CefriumBrowser.onPause()` to `onStop()`.
+  - Fixed bottom-bar swipe hiding on inner-container SPAs (Reels, YouTube Shorts, YouTube Mix playlists) by removing the `!isRootScrollable()` block from passive touch fallback tracking.
+  - Unified all press-and-hold delays across tabs, Speed Dial tiles, and folder rows onto `SoodohMotion.HOLD_GESTURE_DELAY_MS` (`260 ms`).
+
+## Core Features
 
 - **Full Chromium 158 runtime**: Independent rendering, media codecs, HTTP/3 (QUIC), BackForwardCache, DNS-over-HTTPS (automatic), WebRTC LAN IP leak protection, and hardware-accelerated compositing (`--in-process-gpu`).
 - **Pure Jetpack Compose UI**: Custom design tokens (`Inter`, hairline borders, light and dark themes), zero Material3 bloat, and draw-phase animations synced to display refresh.
-- **Compact top tab bar**: Symmetric tab strip with favicon-only or icon + name modes, `200 ms` hold dropdown (Pin, Duplicate, New tab, Close others, Close), and vertical swipe-to-close.
-- **Speed Dial homepage**: 4-column grid with disk-persistent favicon caching (`cacheDir/favicons`), automatic luminance inversion for monochrome logos, `220 ms` hold dropdown, drag-to-reorder, and a floating `+ Add` pill.
-- **Floating bottom bar**: Taut rubber-band swipe physics with velocity fling switching, non-overlapping gutter chevrons, and VSYNC-locked compositor scroll hide/show.
-- **Omnibox bottom sheet**: Auto-selects the current URL for instant overwrite typing, active-page strip with Copy/Share/Lock, search engine switching, and live suggestions.
-- **Built-in ad and tracker shields (`adblock-rust 0.14.0`)**:
-  - Network-level request blocking and `$removeparam` URL tracking parameter stripping directly on Chromium's IO thread.
-  - Page-specific and generic CSS cosmetic element hiding injected via `document.adoptedStyleSheets`.
-  - Configurable **Filter Lists** screen with built-in toggles, custom http(s) list URLs, custom ABP user rules, manual updates, and live stats.
+- **Built-in ad and tracker shields (`adblock-rust 0.14.0`)**: Network-level request blocking, `$removeparam` URL tracking stripping on Chromium's IO thread, page-specific and generic CSS cosmetic element hiding via `document.adoptedStyleSheets`, configurable built-in lists, custom URLs, and per-line user rules.
 - **RAM and battery hygiene**: RAM-tier-aware browser and renderer caps (`<= 3 GB`, `<= 5 GB`, `> 5 GB`), configurable tab hibernation timeout (`5m` to `7d`), renderer crash auto-recovery, bounded caches, and memory-trim hooks.
-- **Browser essentials**: Private tabs, tab archive, bookmarks, history, downloads via `MediaStore.Downloads`, find-in-page, SSL error dialog, permission prompts, JS dialogs, context menu sheet, and an **About** screen with live runtime diagnostics.
+- **Browser essentials**: Private tabs, tab archive, find-in-page, SSL error dialog, permission prompts, JS dialogs, context menu sheet, link long-press peek preview, and an **About** screen with live runtime diagnostics.
 
 ## Default Filter Lists
 
@@ -47,14 +73,14 @@ Configured inside **Settings -> Privacy & shield -> Filter lists & rules**:
 
 Custom ABP/uBlock filter list URLs and per-line custom user rules are supported alongside an offline baseline list bundled in `app/src/main/assets/adblock_baseline.txt`.
 
-## Measured Benchmarks & Footprint
+## Benchmarks & Footprint
 
-All metrics below were measured directly from `v0.1-beta` release builds running on an `arm64-v8a` Android test device (`CPH2707`):
+Measured from release builds on an `arm64-v8a` Android test device (`CPH2707`):
 
 | Metric | Measured Value |
 | --- | --- |
-| Cold launch (`am start -W`, `TotalTime`) | `424 ms - 529 ms` (latest logo rebuild: `833 ms` first cold start after install) |
-| Release APK size (`arm64-v8a`, R8 full mode) | `151 MB` (`157,668,691` bytes, includes full Chromium 158 + native codecs + Rust shields) |
+| Cold launch (`am start -W`, `TotalTime`, `v0.1-beta`) | `424 ms - 529 ms` (`833 ms` first cold start after install) |
+| Release APK size (`v0.2-beta`, `arm64-v8a`, R8 full mode) | `150.5 MB` (`157,830,460` bytes, includes Chromium 158 + native codecs + Rust shields) |
 | Native Rust shield library (`libsoodoh_adblock.so`) | `2.9 MB` (stripped, `opt-level = 3`, `lto = "fat"`, `panic = "abort"`) |
 | Compiled filter set (default enabled lists) | `~216k` rules |
 | Serialized FlatBuffer cache (`compiled_engine.dat`) | `10.8 MB` (zero-copy `deserialize_from_owner`, SeaHash checksum verified) |
@@ -64,35 +90,52 @@ All metrics below were measured directly from `v0.1-beta` release builds running
 | HTTP / media disk cache cap (standard RAM) | `50 MB` HTTP / `20 MB` media (`25 MB` / `10 MB` on low-RAM) |
 | Max live browsers / renderer cap (standard RAM) | `4` live / `3` renderers (`2` / `2` on low-RAM) |
 
-## Architecture
+## Project Structure
 
 ```text
 app/src/main/java/com/soodoh/browse/
   SoodohApplication.kt         Startup warmUp + onTrimMemory hooks
-  MainActivity.kt              Single-Activity Compose host wired to CefriumTabPool
+  MainActivity.kt              Single-Activity Compose host, fullscreen, 3-dot sheet
+  LinkViewerActivity.kt        Custom Tabs and standalone external link viewer
+  customtabs/
+    SoodohCustomTabsService.kt Exported CustomTabsService (warmup, newSession, mayLaunchUrl)
   engine/
     SoodohEngineConfig.kt      Chromium 158 flags, --in-process-gpu, RAM-tier caps
     SoodohEngine.kt            Lazy init, resource interceptor, hibernation, cleanup
+    SoodohDownloadManager.kt   Multi-threaded HTTP Range downloader with resume and ETA
     RustAdBlockNative.kt       Thread-safe JNI bridge to libsoodoh_adblock.so
     AdBlockFilterManager.kt    Filter lists, FlatBuffer cache, cosmetic CSS, stats
     SoodohAdBlocker.kt         Pluggable network-thread blocker interface + fallback
-    SoodohTabSession.kt        StateFlow wrapper over CefriumBrowser + scroll listener
-    SoodohEngineView.kt        Hardware-accelerated Surface host + inner-scroll fallback
-    CefriumTabPool.kt          Multi-tab session pool and preview containers
+    SoodohTabSession.kt        StateFlow wrapper over CefriumBrowser, popups, overscroll
+    SoodohEngineView.kt        Surface host, pull-to-refresh, hybrid bottom-bar tracking
+    CefriumTabPool.kt          Multi-tab session pool, popup adoption, preview containers
     SoodohPreferences.kt       Persisted engine and privacy preferences
-    SoodohTabDelegate.kt       UI delegate hooks (permissions, SSL, JS, downloads)
+    SoodohTabDelegate.kt       UI delegate hooks (permissions, SSL, JS, fullscreen, popups)
     CleanUrl.kt                URL normalization and tracking parameter stripping
     NetworkServices.kt         Search suggestions and RAM + disk favicon cache
     AdTrackerBlocklist.kt      Lightweight fallback host blocklist
   state/
-    BrowserModels.kt           Immutable models and settings definitions
+    BrowserModels.kt           Immutable state models (bookmarks/speed dial folders, tabs)
     BrowserStore.kt            Reactive StateFlow store with async JSON persistence
   ui/
-    theme/                     Design tokens and theme setup
-    motion/                    Spring and easing specs
-    icons/                     Pixel icon vector set
-    components/                Tab bar, bottom bar, URL sheet, Speed Dial, Settings,
-                               Filter Lists, About, dialogs, favicon renderer
+    theme/                     Design tokens and light/dark palettes
+    motion/                    Spring/easing specs and shared HOLD_GESTURE_DELAY_MS
+    icons/                     Pixel-grid icon vector set
+    components/
+      MenuAndUtilities.kt      Bookmarks, Speeddials, History, Downloads, Archive, Pin editor
+      BottomBarScrollController.kt VSYNC-locked compositor scroll hide/show controller
+      soodoh/
+        FolderCollectionSheet.kt Shared folder cards, drag-reorder, headers, quick-add rows
+        TopTabBar.kt           Compact top tab bar with hold menu and swipe-to-close
+        FloatingBottomBar.kt   3-piece bottom bar with rubber-band swipe switching
+        SpeedDialHomepage.kt   4-column Speed Dial grid with cached favicons
+        VerticalTabSwitcher.kt 2-column Tab Manager grid with pinned strip and search
+        UrlBottomSheet.kt      Omnibox bottom sheet with auto-select overwrite
+        SettingsDialog.kt      Grouped settings screen
+        FilterListsScreen.kt   adblock-rust lists and custom rule manager
+        AboutScreen.kt         Runtime diagnostics and credits
+        SoodohBottomSheet.kt   Swipe-dismissable animated sheet container
+        TactileButton.kt       Press-scaled button primitives (with fillWidth option)
 
 native-adblock/
   Cargo.toml                   adblock 0.14.0, jni 0.21, serde/serde_json, fat LTO
@@ -107,7 +150,7 @@ docs/assets/
 Prerequisites:
 - JDK 17 or newer (release built with JDK 25)
 - Android SDK with `compileSdk 37.2`, Build Tools `37.0.0`, and NDK `28.2.13676358`
-- Rust toolchain with the `aarch64-linux-android` target (only needed to recompile `libsoodoh_adblock.so`; a prebuilt `.so` is checked into `app/src/main/jniLibs/arm64-v8a/`)
+- Rust toolchain with `aarch64-linux-android` target (only needed to recompile `libsoodoh_adblock.so`; a prebuilt `.so` is checked into `app/src/main/jniLibs/arm64-v8a/`)
 
 ```bash
 # Optional: rebuild native Rust adblock library (arm64-v8a)
@@ -124,9 +167,9 @@ cp native-adblock/target/aarch64-linux-android/release/libsoodoh_adblock.so app/
 adb install -r app/build/outputs/apk/release/app-release.apk
 ```
 
-## Release Notes
+## Releases
 
-See [GitHub Releases](https://github.com/yashrajrocxx/soodoh-browse/releases) for prebuilt `arm64-v8a` beta APKs.
+Prebuilt `arm64-v8a` beta APKs are published on [GitHub Releases](https://github.com/yashrajrocxx/soodoh-browse/releases).
 
 ## Credits & Thanks
 
@@ -138,5 +181,5 @@ See [GitHub Releases](https://github.com/yashrajrocxx/soodoh-browse/releases) fo
 
 ## Versioning & License
 
-Current release: **`v0.1-beta`** (`versionCode 102`).
+Current release: **`v0.2-beta`** (`versionCode 103`).
 The native Rust ad-block bridge (`native-adblock/`) uses `adblock-rust` under **MPL-2.0**.

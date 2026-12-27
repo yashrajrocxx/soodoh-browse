@@ -4,21 +4,28 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.util.AttributeSet
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import kotlin.math.abs
+import kotlin.math.tanh
 
 /**
  * Hardware-accelerated host view for a [SoodohTabSession].
  * Embeds Cefrium's [com.cefrium.CefriumSurfaceContainer] cleanly in XML or Compose `AndroidView`.
  *
- * Root scrolling is observed directly from Chromium's compositor (`GestureStateListener` in
- * [SoodohTabSession]). This view's passive `dispatchTouchEvent` observer serves strictly as a
- * 1:1 finger-tracking + `VelocityTracker` fallback for inner-`div` (`overflow: auto`) SPAs where
- * the root document has no scroll range. It never intercepts or delays Chromium's touch pipeline.
+ * Two passive, non-blocking gesture observers run alongside Chromium's touch pipeline:
+ *  1. **Universal Top-Edge Pull-to-Refresh:** Activates whenever the user pulls straight down
+ *     from the top boundary (`currentScrollYPx() <= 12`) OR whenever Chromium fires
+ *     `OverscrollRefreshHandler.start(PULL_TO_REFRESH)`. Works mid-load, after load, and on
+ *     every site with zero async-IPC cutoff, deliberate `88.dp` arming threshold, haptic tick,
+ *     slide-back cancel, and reliable reload on `ACTION_UP`.
+ *  2. **Hybrid Bottom-Bar Swipe Tracking:** Drives the floating bottom bar on inner-`div` /
+ *     JS-carousel SPAs (Reels, YouTube Shorts, YouTube Mix playlists, etc.) whenever Chromium's
+ *     root document scroll offset doesn't move.
  */
 class SoodohEngineView @JvmOverloads constructor(
     context: Context,
@@ -27,22 +34,41 @@ class SoodohEngineView @JvmOverloads constructor(
 
     private var attachedSession: SoodohTabSession? = null
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private val density = context.resources.displayMetrics.density
+    private val pullTriggerPx = 88f * density
+    private val pullVisualMaxPx = 116f * density
+    private val topEdgeTolerancePx = 12
+
     private var downX = 0f
     private var downY = 0f
     private var lastY = 0f
+    private var pointerDownNow = false
     private var trackingVerticalDrag = false
     private var rejectedAsHorizontal = false
     private var velocityTracker: VelocityTracker? = null
 
-    /** Called during fallback drag on non-root-scrollable SPAs (+dy = finger up / scroll down). */
+    private var pullEligible = false
+    private var ptrActive = false
+    private var ptrAnchorY = 0f
+    private var ptrArmed = false
+
+    /** Called during fallback drag on inner-container SPAs (+dy = finger up / scroll down). */
     var onFallbackDrag: ((dyPx: Int) -> Unit)? = null
 
     /** Called on gesture end/cancel during fallback drag with vertical velocity (px/s). */
     var onFallbackDragEnd: ((yVelocityPxPerSec: Float) -> Unit)? = null
 
+    /** Called during a pull-to-refresh gesture with `0f..1f` damped progress and `armed` state. */
+    var onPullProgress: ((progress: Float, armed: Boolean) -> Unit)? = null
+
+    /** Called when finger lifts or gesture cancels (`shouldRefresh = true` only past `88.dp`). */
+    var onPullRelease: ((shouldRefresh: Boolean) -> Unit)? = null
+
     fun attach(session: SoodohTabSession) {
         val prev = attachedSession
         if (prev != null && prev !== session) {
+            prev.onNativePullStarted = null
+            prev.onNativePullReset = null
             prev.markBackgrounded()
             prev.browser?.let { oldBrowser ->
                 runCatching {
@@ -56,6 +82,20 @@ class SoodohEngineView @JvmOverloads constructor(
         val sameSession = prev === session && session.hasLiveBrowser()
         attachedSession = session
         SoodohEngine.markActive(session)
+
+        session.onNativePullStarted = {
+            if (pointerDownNow && !session.state.value.isFullscreen && !rejectedAsHorizontal && !ptrActive) {
+                ptrActive = true
+                ptrAnchorY = downY
+                ptrArmed = false
+                trackingVerticalDrag = false
+            }
+        }
+        session.onNativePullReset = {
+            if (!pointerDownNow && ptrActive) {
+                cancelPull(notify = true)
+            }
+        }
 
         val act = findActivity(context) ?: return
         val b = session.ensureBrowser(act)
@@ -74,8 +114,11 @@ class SoodohEngineView @JvmOverloads constructor(
     }
 
     fun detach() {
+        cancelPull(notify = true)
         releaseVelocityTracker()
         attachedSession?.let { session ->
+            session.onNativePullStarted = null
+            session.onNativePullReset = null
             session.markBackgrounded()
             session.browser?.let { b ->
                 runCatching {
@@ -92,71 +135,142 @@ class SoodohEngineView @JvmOverloads constructor(
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        val dragListener = onFallbackDrag
-        val endListener = onFallbackDragEnd
         val session = attachedSession
-        if (dragListener != null && endListener != null && session != null) {
-            if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
-                session.ensureScrollObserver()
-                session.compositorMovedThisGesture = false
-            }
-            val useFallback = !session.isRootScrollable() && !session.compositorMovedThisGesture
-            if (useFallback) {
-                when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        releaseVelocityTracker()
-                        velocityTracker = VelocityTracker.obtain().also { it.addMovement(ev) }
-                        downX = ev.rawX
-                        downY = ev.rawY
-                        lastY = ev.rawY
-                        trackingVerticalDrag = false
-                        rejectedAsHorizontal = false
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        velocityTracker?.addMovement(ev)
-                        if (ev.pointerCount == 1 && !rejectedAsHorizontal) {
-                            val dx = abs(ev.rawX - downX)
-                            val cumulativeY = downY - ev.rawY
-                            val dyRaw = lastY - ev.rawY
-                            if (!trackingVerticalDrag) {
-                                val absCumY = abs(cumulativeY)
-                                if (dx > touchSlop && dx > absCumY * 1.15f) {
-                                    rejectedAsHorizontal = true
-                                } else if (absCumY > touchSlop) {
-                                    trackingVerticalDrag = true
-                                    dragListener.invoke(cumulativeY.toInt())
+        if (session != null && !session.state.value.isFullscreen) {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    pointerDownNow = true
+                    session.ensureScrollObserver()
+                    session.compositorMovedThisGesture = false
+                    releaseVelocityTracker()
+                    velocityTracker = VelocityTracker.obtain().also { it.addMovement(ev) }
+                    downX = ev.rawX
+                    downY = ev.rawY
+                    lastY = ev.rawY
+                    trackingVerticalDrag = false
+                    rejectedAsHorizontal = false
+                    ptrActive = false
+                    ptrArmed = false
+                    ptrAnchorY = downY
+                    // Allow top-edge pull-to-refresh even while the page is still loading
+                    pullEligible = session.currentScrollYPx() <= topEdgeTolerancePx
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    velocityTracker?.addMovement(ev)
+                    val prevY = lastY
+                    lastY = ev.rawY
+                    if (ev.pointerCount == 1 && !rejectedAsHorizontal) {
+                        val dx = abs(ev.rawX - downX)
+                        val dyRaw = prevY - ev.rawY
+                        val totalDownFromStart = ev.rawY - downY
+
+                        // Start top-edge pull-to-refresh immediately on deliberate downward drag (no async wait)
+                        if (!ptrActive &&
+                            pullEligible &&
+                            !session.compositorMovedThisGesture &&
+                            session.currentScrollYPx() <= topEdgeTolerancePx &&
+                            totalDownFromStart > touchSlop * 1.5f &&
+                            totalDownFromStart > dx * 1.35f
+                        ) {
+                            ptrActive = true
+                            ptrAnchorY = downY + touchSlop * 1.5f
+                            ptrArmed = false
+                            trackingVerticalDrag = false
+                        }
+
+                        if (ptrActive) {
+                            val pullFromAnchor = ev.rawY - ptrAnchorY
+                            if (pullFromAnchor <= 0f) {
+                                if (ptrArmed) ptrArmed = false
+                                onPullProgress?.invoke(0f, false)
+                            } else {
+                                val progress = tanh((pullFromAnchor / pullVisualMaxPx).toDouble())
+                                    .toFloat()
+                                    .coerceIn(0f, 1f)
+                                val nowArmed = pullFromAnchor >= pullTriggerPx
+                                if (nowArmed && !ptrArmed) {
+                                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                 }
-                            } else if (dyRaw != 0f) {
-                                dragListener.invoke(dyRaw.toInt())
+                                ptrArmed = nowArmed
+                                onPullProgress?.invoke(progress, nowArmed)
                             }
-                            lastY = ev.rawY
+                        } else {
+                            // Hybrid bottom-bar swipe tracking (works on regular pages AND Reels / YT Shorts / Mix sheets)
+                            val dragListener = onFallbackDrag
+                            if (dragListener != null) {
+                                if (session.compositorMovedThisGesture) {
+                                    trackingVerticalDrag = false
+                                    pullEligible = false
+                                    releaseVelocityTracker()
+                                } else {
+                                    val cumulativeUpY = downY - ev.rawY
+                                    if (!trackingVerticalDrag) {
+                                        val absCumY = abs(cumulativeUpY)
+                                        if (dx > touchSlop && dx > absCumY * 1.15f) {
+                                            rejectedAsHorizontal = true
+                                            pullEligible = false
+                                        } else if (absCumY > touchSlop * 1.3f && absCumY > dx * 1.25f) {
+                                            trackingVerticalDrag = true
+                                            dragListener.invoke(cumulativeUpY.toInt())
+                                        }
+                                    } else if (dyRaw != 0f) {
+                                        dragListener.invoke(dyRaw.toInt())
+                                    }
+                                }
+                            }
                         }
                     }
-                    MotionEvent.ACTION_POINTER_DOWN -> {
-                        trackingVerticalDrag = false
-                        rejectedAsHorizontal = true
-                        releaseVelocityTracker()
+                }
+
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    trackingVerticalDrag = false
+                    rejectedAsHorizontal = true
+                    pullEligible = false
+                    cancelPull(notify = true)
+                    releaseVelocityTracker()
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    pointerDownNow = false
+                    if (ptrActive) {
+                        val shouldRefresh = ev.actionMasked == MotionEvent.ACTION_UP && ptrArmed
+                        ptrActive = false
+                        ptrArmed = false
+                        pullEligible = false
+                        onPullRelease?.invoke(shouldRefresh)
+                        if (shouldRefresh) {
+                            session.reload()
+                        }
                     }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        if (trackingVerticalDrag) {
+                    if (trackingVerticalDrag && !session.compositorMovedThisGesture) {
+                        val endListener = onFallbackDragEnd
+                        if (endListener != null) {
                             velocityTracker?.let { vt ->
                                 vt.addMovement(ev)
                                 vt.computeCurrentVelocity(1000)
                                 endListener.invoke(vt.yVelocity)
                             } ?: endListener.invoke(0f)
                         }
-                        trackingVerticalDrag = false
-                        rejectedAsHorizontal = false
-                        releaseVelocityTracker()
                     }
+                    trackingVerticalDrag = false
+                    rejectedAsHorizontal = false
+                    pullEligible = false
+                    releaseVelocityTracker()
                 }
-            } else if (velocityTracker != null) {
-                releaseVelocityTracker()
-                trackingVerticalDrag = false
-                rejectedAsHorizontal = false
             }
         }
         return super.dispatchTouchEvent(ev)
+    }
+
+    private fun cancelPull(notify: Boolean) {
+        if (ptrActive || ptrArmed) {
+            ptrActive = false
+            ptrArmed = false
+            if (notify) {
+                onPullRelease?.invoke(false)
+            }
+        }
     }
 
     private fun releaseVelocityTracker() {

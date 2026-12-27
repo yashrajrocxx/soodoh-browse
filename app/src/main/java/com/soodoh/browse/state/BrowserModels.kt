@@ -37,6 +37,7 @@ enum class OverlayPanel {
     ARCHIVE,
     ADD_PIN,
     EDIT_PIN,
+    MANAGE_FOLDERS,
 }
 
 @Immutable
@@ -113,11 +114,18 @@ data class ClipboardSuggestion(
 )
 
 @Immutable
+data class BookmarkFolder(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+)
+
+@Immutable
 data class BookmarkEntry(
     val id: String = UUID.randomUUID().toString(),
     val title: String,
     val url: String,
     val domain: String,
+    val folderId: String? = null,
 )
 
 @Immutable
@@ -176,6 +184,7 @@ data class BrowserState(
     val pins: List<PinSite> = emptyList(),
     val siteSearchShortcuts: List<SiteSearchChip> = emptyList(),
     val bookmarks: List<BookmarkEntry> = emptyList(),
+    val bookmarkFolders: List<BookmarkFolder> = emptyList(),
     val history: List<HistoryEntry> = emptyList(),
     val downloads: List<DownloadEntry> = emptyList(),
     val settings: BrowserSettings = BrowserSettings(),

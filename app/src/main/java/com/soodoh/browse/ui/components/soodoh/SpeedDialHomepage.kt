@@ -79,7 +79,6 @@ private val TILE_BOX_SIZE = 56.dp
 private val TILE_FAVICON_SIZE = 36.dp
 private val TILE_CORNER_RADIUS = 14.dp
 private val TILE_FAVICON_CORNER = 9.dp
-private const val SPEED_DIAL_HOLD_DELAY_MS = 220L
 
 /**
  * Refined 4-column Speed Dial homepage with compact square wells and large crisp favicons:
@@ -208,7 +207,7 @@ fun SpeedDialHomepage(
                             var localDy = 0f
 
                             val holdJob: Job = scope.launch {
-                                delay(SPEED_DIAL_HOLD_DELAY_MS)
+                                delay(SoodohMotion.HOLD_GESTURE_DELAY_MS)
                                 if (!movedBeforeHold && !draggingLocal) {
                                     holdTriggered = true
                                     suppressClicksUntilMs = SystemClock.elapsedRealtime() + 650L
@@ -310,7 +309,7 @@ fun SpeedDialHomepage(
                     start = 20.dp,
                     end = 20.dp,
                     top = 24.dp,
-                    bottom = 136.dp,
+                    bottom = 96.dp,
                 ),
                 verticalArrangement = Arrangement.spacedBy(20.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -370,6 +369,8 @@ fun SpeedDialHomepage(
                             .zIndex(if (isDragging) 10f else 0f)
                             .then(
                                 if (isDragging) Modifier else Modifier.animateItem(
+                                    fadeInSpec = null,
+                                    fadeOutSpec = null,
                                     placementSpec = SoodohMotion.snappySpring(),
                                 ),
                             )
@@ -386,19 +387,6 @@ fun SpeedDialHomepage(
 
             }
         }
-
-        // Minimal floating [ + Add ] pill docked cleanly right above the bottom bar.
-        AddSpeedDialPill(
-            onClick = {
-                if (openMenuPinId == null && SystemClock.elapsedRealtime() >= suppressClicksUntilMs) {
-                    onAddSiteClick()
-                }
-            },
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(bottom = 72.dp),
-        )
     }
 }
 
@@ -554,53 +542,5 @@ private fun SpeedDialSquareTile(
                 onClick = onRemove,
             )
         }
-    }
-}
-
-@Composable
-private fun AddSpeedDialPill(
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = Soodoh.colors
-    val interaction = remember { MutableInteractionSource() }
-
-    Row(
-        modifier = modifier
-            .height(34.dp)
-            .soodohPress(interaction, targetScale = 0.94f)
-            .shadow(
-                elevation = 3.dp,
-                shape = CircleShape,
-                ambientColor = colors.shadowAmbient,
-                spotColor = colors.shadowSpot,
-            )
-            .clip(CircleShape)
-            .background(colors.bgCard)
-            .border(SoodohMetrics.Hairline, colors.borderDefault, CircleShape)
-            .clickable(
-                interactionSource = interaction,
-                indication = null,
-                onClick = onClick,
-            )
-            .padding(horizontal = 14.dp)
-            .testTag("speed_dial_add_tile"),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        SoodohIcon(
-            imageVector = PixelIcons.Plus,
-            contentDescription = null,
-            tint = colors.textSubtle,
-            modifier = Modifier.size(12.dp),
-        )
-        BasicText(
-            text = "Add",
-            style = SoodohType.Label.copy(
-                color = colors.textDefault,
-                fontWeight = FontWeight.Medium,
-            ),
-            maxLines = 1,
-        )
     }
 }

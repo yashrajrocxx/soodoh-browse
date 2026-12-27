@@ -117,9 +117,24 @@ interface SoodohTabDelegate {
 
     /**
      * Request to open a new window/tab (`target="_blank"` or `window.open`).
+     * Override this variant to adopt the engine-created [popupBrowser] directly so
+     * `window.opener` and redirect/sign-in flows stay intact without double-loading.
+     */
+    fun onCreateWindowPopup(
+        session: SoodohTabSession,
+        popupBrowser: CefriumBrowser,
+        targetUrl: String,
+        userGesture: Boolean,
+    ): Boolean = false
+
+    /**
+     * Request to open a new window/tab (`target="_blank"` or `window.open`).
      * Return `true` if the UI opened a new tab; `false` falls back to loading in [session].
      */
     fun onCreateWindow(session: SoodohTabSession, targetUrl: String, userGesture: Boolean): Boolean = false
+
+    /** A popup tab requested `window.close()`. */
+    fun onCloseWindow(session: SoodohTabSession) = Unit
 
     /** Download lifecycle callback for UI progress rows / snackbars. */
     fun onDownloadEvent(session: SoodohTabSession, event: DownloadEvent) = Unit
@@ -132,6 +147,9 @@ interface SoodohTabDelegate {
 
     /** Candidate favicon URLs reported by Chromium (best first). */
     fun onFaviconUrlsChanged(session: SoodohTabSession, urls: List<String>) = Unit
+
+    /** HTML5 / video fullscreen state changed. */
+    fun onFullscreenChanged(session: SoodohTabSession, fullscreen: Boolean) = Unit
 
     /** Chromium compositor root scroll started. */
     fun onScrollStarted(session: SoodohTabSession, scrollY: Int, maxScrollY: Int) = Unit

@@ -1,6 +1,7 @@
 package com.soodoh.browse.ui.components.soodoh
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -21,9 +22,11 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
@@ -56,6 +59,7 @@ fun SoodohBottomSheet(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     title: String? = null,
+    scrollable: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = Soodoh.colors
@@ -114,6 +118,7 @@ fun SoodohBottomSheet(
                     .clip(shape)
                     .background(colors.bgMenu)
                     .border(SoodohMetrics.Hairline, colors.borderDefault, shape)
+                    .animateContentSize(animationSpec = SoodohMotion.smoothSpring())
                     .navigationBarsPadding()
                     .padding(top = 8.dp, bottom = 14.dp, start = 12.dp, end = 12.dp)
                     .testTag("soodoh_bottom_sheet"),
@@ -168,7 +173,17 @@ fun SoodohBottomSheet(
                         )
                     }
                 }
-                content()
+                if (scrollable) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 520.dp)
+                            .verticalScroll(rememberScrollState()),
+                        content = content,
+                    )
+                } else {
+                    content()
+                }
             }
         }
     }

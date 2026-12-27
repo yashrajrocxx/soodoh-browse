@@ -32,7 +32,28 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.APP_BROWSER" />
             </intent-filter>
+        </activity>
+
+        <!-- Standalone link viewer and Android Custom Tabs Activity.
+             Isolated empty taskAffinity prevents merging into MainActivity's Recents card,
+             excludeFromRecents + autoRemoveFromRecents keep temporary links out of Recents when
+             launched with FLAG_ACTIVITY_NEW_TASK, and launchMode="standard" embeds directly
+             inside the caller's task whenever the host launches a Custom Tab without NEW_TASK. -->
+        <activity
+            android:name=".LinkViewerActivity"
+            android:allowTaskReparenting="false"
+            android:autoRemoveFromRecents="true"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density"
+            android:documentLaunchMode="never"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:hardwareAccelerated="true"
+            android:launchMode="standard"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Soodoh.CustomTab"
+            android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -41,5 +62,27 @@
                 <data android:scheme="https" />
             </intent-filter>
         </activity>
+
+        <!-- Custom Tabs Service advertising the customization categories implemented by
+             LinkViewerActivity so host apps recognize soodoh-browse as a Custom Tabs provider. -->
+        <service
+            android:name=".customtabs.SoodohCustomTabsService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.support.customtabs.action.CustomTabsService" />
+                <category android:name="androidx.browser.customtabs.category.ColorSchemeCustomization" />
+                <category android:name="androidx.browser.customtabs.category.NavBarColorCustomization" />
+            </intent-filter>
+        </service>
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/soodoh_file_paths" />
+        </provider>
     </application>
 </manifest>

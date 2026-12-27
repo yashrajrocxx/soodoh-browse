@@ -522,7 +522,7 @@ class BrowserStore(
         switchToIt: Boolean = true,
         isPrivate: Boolean = false,
         clipboardText: String? = null,
-    ) {
+    ): String {
         val tab = if (!url.isNullOrBlank()) {
             val norm = normalizeNavigableUrl(url)
             val domain = extractCleanHost(norm)
@@ -568,6 +568,7 @@ class BrowserStore(
             recordHistory(tab.title, tab.url, tab.domain)
         }
         persist()
+        return tab.id
     }
 
     fun openNewPrivateTab(focusSearch: Boolean = false) {
@@ -832,6 +833,104 @@ class BrowserStore(
         _state.update { it.copy(editingPinId = pinId, activePanel = OverlayPanel.EDIT_PIN) }
     }
 
+    fun addSpeedDialFolder(rawName: String) {
+        val cleanName = rawName.trim()
+        if (cleanName.isEmpty()) return
+        val folder = SpeedDialFolder(
+            id = "folder_${UUID.randomUUID().toString().take(8)}",
+            name = cleanName,
+            sites = emptyList(),
+        )
+        _state.update { state ->
+            val updated = state.speedDialFolders + folder
+            state.copy(
+                speedDialFolders = updated,
+                activeFolderIndex = updated.lastIndex,
+                editingPinId = null,
+            )
+        }
+        persist()
+    }
+
+    fun renameSpeedDialFolder(folderId: String, rawName: String) {
+        val cleanName = rawName.trim()
+        if (cleanName.isEmpty()) return
+        _state.update { state ->
+            state.copy(
+                speedDialFolders = state.speedDialFolders.map { f ->
+                    if (f.id == folderId) f.copy(name = cleanName) else f
+                },
+            )
+        }
+        persist()
+    }
+
+    fun deleteSpeedDialFolder(folderId: String) {
+        _state.update { state ->
+            if (state.speedDialFolders.size <= 1) return@update state
+            val removeIdx = state.speedDialFolders.indexOfFirst { it.id == folderId }
+            if (removeIdx == -1) return@update state
+            val updated = state.speedDialFolders.filterNot { it.id == folderId }
+            val nextIdx = when {
+                state.activeFolderIndex > removeIdx -> state.activeFolderIndex - 1
+                state.activeFolderIndex >= updated.size -> updated.lastIndex
+                else -> state.activeFolderIndex
+            }.coerceIn(0, updated.lastIndex)
+            state.copy(
+                speedDialFolders = updated,
+                activeFolderIndex = nextIdx,
+                pins = updated.firstOrNull { it.id == "folder_home" }?.sites ?: updated.first().sites,
+                editingPinId = null,
+            )
+        }
+        persist()
+    }
+
+    fun moveSpeedDialFolder(fromIndex: Int, toIndex: Int) {
+        if (fromIndex == toIndex) return
+        _state.update { state ->
+            val mutable = state.speedDialFolders.toMutableList()
+            if (fromIndex !in mutable.indices || toIndex !in mutable.indices) return@update state
+            val activeId = mutable.getOrNull(state.activeFolderIndex)?.id
+            val moved = mutable.removeAt(fromIndex)
+            mutable.add(toIndex, moved)
+            val nextActiveIdx = activeId?.let { id -> mutable.indexOfFirst { it.id == id } }
+                ?.takeIf { it >= 0 }
+                ?: state.activeFolderIndex.coerceIn(0, mutable.lastIndex)
+            state.copy(
+                speedDialFolders = mutable,
+                activeFolderIndex = nextActiveIdx,
+            )
+        }
+        persist()
+    }
+
+    fun moveSiteToFolder(fromFolderId: String, pinId: String, toFolderId: String) {
+        if (fromFolderId == toFolderId) return
+        _state.update { state ->
+            val fromFolder = state.speedDialFolders.firstOrNull { it.id == fromFolderId } ?: return@update state
+            val pin = fromFolder.sites.firstOrNull { it.id == pinId } ?: return@update state
+            val toIdx = state.speedDialFolders.indexOfFirst { it.id == toFolderId }
+            if (toIdx == -1) return@update state
+            val updated = state.speedDialFolders.map { f ->
+                when (f.id) {
+                    fromFolderId -> f.copy(sites = f.sites.filterNot { it.id == pinId })
+                    toFolderId -> f.copy(sites = f.sites + pin)
+                    else -> f
+                }
+            }
+            val homeSites = updated.firstOrNull { it.id == "folder_home" }?.sites ?: state.pins
+            state.copy(
+                speedDialFolders = updated,
+                pins = homeSites,
+                activeFolderIndex = toIdx,
+                editingPinId = null,
+                activePanel = if (state.activePanel == OverlayPanel.EDIT_PIN) OverlayPanel.NONE else state.activePanel,
+            )
+        }
+        persist()
+    }
+
     fun startEditingPin(pinId: String?) {
         _state.update { it.copy(editingPinId = pinId) }
     }
@@ -869,12 +968,13 @@ class BrowserStore(
         persist()
     }
 
-    fun addBookmark(title: String, rawUrl: String) {
+    fun addBookmark(title: String, rawUrl: String, folderId: String? = null) {
         val norm = normalizeNavigableUrl(rawUrl)
         val domain = extractCleanHost(norm)
         if (domain.isBlank()) return
         val cleanTitle = title.trim().ifBlank { domain }
-        val entry = BookmarkEntry(title = cleanTitle, url = norm, domain = domain)
+        val validFolder = folderId?.takeIf { id -> _state.value.bookmarkFolders.any { it.id == id } }
+        val entry = BookmarkEntry(title = cleanTitle, url = norm, domain = domain, folderId = validFolder)
         _state.update { state ->
             state.copy(bookmarks = listOf(entry) + state.bookmarks.filterNot { it.url == norm })
         }
@@ -886,6 +986,85 @@ class BrowserStore(
         persist()
     }
 
+    fun updateBookmark(id: String, title: String, rawUrl: String, folderId: String? = null) {
+        val norm = normalizeNavigableUrl(rawUrl)
+        val domain = extractCleanHost(norm)
+        if (domain.isBlank()) return
+        val cleanTitle = title.trim().ifBlank { domain }
+        val validFolder = folderId?.takeIf { fid -> _state.value.bookmarkFolders.any { it.id == fid } }
+        _state.update { state ->
+            state.copy(
+                bookmarks = state.bookmarks.map { b ->
+                    if (b.id == id) b.copy(title = cleanTitle, url = norm, domain = domain, folderId = validFolder) else b
+                },
+            )
+        }
+        persist()
+    }
+
+    fun addBookmarkFolder(rawName: String): String? {
+        val cleanName = rawName.trim()
+        if (cleanName.isEmpty()) return null
+        val folder = BookmarkFolder(
+            id = "bmf_${UUID.randomUUID().toString().take(8)}",
+            name = cleanName,
+        )
+        _state.update { state ->
+            state.copy(bookmarkFolders = state.bookmarkFolders + folder)
+        }
+        persist()
+        return folder.id
+    }
+
+    fun renameBookmarkFolder(folderId: String, rawName: String) {
+        val cleanName = rawName.trim()
+        if (cleanName.isEmpty()) return
+        _state.update { state ->
+            state.copy(
+                bookmarkFolders = state.bookmarkFolders.map { f ->
+                    if (f.id == folderId) f.copy(name = cleanName) else f
+                },
+            )
+        }
+        persist()
+    }
+
+    fun deleteBookmarkFolder(folderId: String) {
+        _state.update { state ->
+            state.copy(
+                bookmarkFolders = state.bookmarkFolders.filterNot { it.id == folderId },
+                bookmarks = state.bookmarks.map { b ->
+                    if (b.folderId == folderId) b.copy(folderId = null) else b
+                },
+            )
+        }
+        persist()
+    }
+
+    fun moveBookmarkFolder(fromIndex: Int, toIndex: Int) {
+        if (fromIndex == toIndex) return
+        _state.update { state ->
+            val mutable = state.bookmarkFolders.toMutableList()
+            if (fromIndex !in mutable.indices || toIndex !in mutable.indices) return@update state
+            val moved = mutable.removeAt(fromIndex)
+            mutable.add(toIndex, moved)
+            state.copy(bookmarkFolders = mutable)
+        }
+        persist()
+    }
+
+    fun moveBookmarkToFolder(id: String, folderId: String?) {
+        val validFolder = folderId?.takeIf { fid -> _state.value.bookmarkFolders.any { it.id == fid } }
+        _state.update { state ->
+            state.copy(
+                bookmarks = state.bookmarks.map { b ->
+                    if (b.id == id) b.copy(folderId = validFolder) else b
+                },
+            )
+        }
+        persist()
+    }
+
     fun deleteHistory(id: String) {
         _state.update { it.copy(history = it.history.filterNot { h -> h.id == id }) }
         persist()
@@ -893,6 +1072,19 @@ class BrowserStore(
 
     fun clearHistory() {
         _state.update { it.copy(history = emptyList()) }
+        persist()
+    }
+
+    /** Clears history entries visited within [durationMs] of now, or all history when null. */
+    fun clearHistorySince(durationMs: Long?) {
+        if (durationMs == null) {
+            clearHistory()
+            return
+        }
+        val cutoff = System.currentTimeMillis() - durationMs
+        _state.update { state ->
+            state.copy(history = state.history.filter { it.visitedTimestampMs < cutoff })
+        }
         persist()
     }
 
@@ -1216,9 +1408,21 @@ class BrowserStore(
             root.put("speedDialFolders", foldersArr)
             root.put("activeFolderIndex", s.activeFolderIndex)
 
+            val bmFoldersArr = JSONArray()
+            s.bookmarkFolders.forEach { f ->
+                bmFoldersArr.put(JSONObject().put("id", f.id).put("name", f.name))
+            }
+            root.put("bookmarkFolders", bmFoldersArr)
+
             val bmArr = JSONArray()
             s.bookmarks.forEach { b ->
-                bmArr.put(JSONObject().put("id", b.id).put("title", b.title).put("url", b.url).put("domain", b.domain))
+                val obj = JSONObject()
+                    .put("id", b.id)
+                    .put("title", b.title)
+                    .put("url", b.url)
+                    .put("domain", b.domain)
+                if (b.folderId != null) obj.put("folderId", b.folderId)
+                bmArr.put(obj)
             }
             root.put("bookmarks", bmArr)
 
@@ -1292,6 +1496,7 @@ class BrowserStore(
                 pins = pins,
                 siteSearchShortcuts = DefaultSiteShortcuts,
                 bookmarks = parseBookmarks(root.optJSONArray("bookmarks")).distinctBy { it.id },
+                bookmarkFolders = parseBookmarkFolders(root.optJSONArray("bookmarkFolders")).distinctBy { it.id },
                 history = parseHistory(root.optJSONArray("history")).distinctBy { it.id },
                 downloads = parseDownloads(root.optJSONArray("downloads")).distinctBy { it.id },
                 settings = settings,
@@ -1387,13 +1592,26 @@ class BrowserStore(
         }
     }
 
+    private fun parseBookmarkFolders(arr: JSONArray?): List<BookmarkFolder> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id").ifBlank { UUID.randomUUID().toString() }
+                val name = o.optString("name").ifBlank { "Folder" }
+                add(BookmarkFolder(id = id, name = name))
+            }
+        }
+    }
+
     private fun parseBookmarks(arr: JSONArray?): List<BookmarkEntry> {
         if (arr == null) return emptyList()
         return buildList {
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
                 val id = o.optString("id").ifBlank { UUID.randomUUID().toString() }
-                add(BookmarkEntry(id, o.optString("title"), o.optString("url"), o.optString("domain")))
+                val fid = o.optString("folderId").takeIf { it.isNotBlank() && it != "null" }
+                add(BookmarkEntry(id, o.optString("title"), o.optString("url"), o.optString("domain"), fid))
             }
         }
     }

@@ -1,11 +1,17 @@
 package com.soodoh.browse.ui.components.soodoh
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,42 +28,67 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.soodoh.browse.state.TabState
 import com.soodoh.browse.ui.components.SiteFavicon
 import com.soodoh.browse.ui.components.SoodohIcon
 import com.soodoh.browse.ui.icons.PixelIcons
+import com.soodoh.browse.ui.motion.SoodohMotion
+import com.soodoh.browse.ui.motion.soodohPress
 import com.soodoh.browse.ui.theme.Soodoh
 import com.soodoh.browse.ui.theme.SoodohMetrics
-import com.soodoh.browse.ui.theme.SoodohRadii
 import com.soodoh.browse.ui.theme.SoodohType
+import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 /**
- * Vertical stack of tab cards styled with soodoh-ui tokens:
- *  - Active tab card displays the 3.dp --brand-500 (#FA500F) left indicator bar
- *  - Favicon, title, domain, optional Private badge, and close × TactileButton
- *  - Header with + New tab, + Private tab, and Done controls
+ * Redesigned Soodoh Tab Manager:
+ *  - Compact editorial header with tab count pill, inline confirm Clear all, Archive shortcut, and Done
+ *  - Dedicated pinned tab chip strip when any tab is pinned
+ *  - Clean 2-column card grid with domain-tinted hero preview well, active accent ring,
+ *    loading hairline, Private/Pin markers, and swipe-left/right to close
+ *  - Floating tactile bottom action dock for New tab and Private tab
  */
 @Composable
 fun VerticalTabSwitcher(
     tabs: List<TabState>,
     activeTabId: String,
+    archivedCount: Int = 0,
     onSelectTab: (String) -> Unit,
     onCloseTab: (String) -> Unit,
+    onTogglePinTab: ((String) -> Unit)? = null,
+    onOpenArchive: (() -> Unit)? = null,
     onNewTab: () -> Unit,
     onNewPrivateTab: () -> Unit,
     onCloseAll: () -> Unit,
@@ -65,144 +96,460 @@ fun VerticalTabSwitcher(
     modifier: Modifier = Modifier,
 ) {
     val colors = Soodoh.colors
+    var confirmClear by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
 
-    Column(
+    val filteredTabs = remember(tabs, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) tabs
+        else tabs.filter {
+            it.title.lowercase().contains(q) ||
+                it.domain.lowercase().contains(q) ||
+                it.url.lowercase().contains(q)
+        }
+    }
+    val pinnedTabs = remember(filteredTabs) { filteredTabs.filter { it.isPinned } }
+    val regularTabs = remember(filteredTabs) { filteredTabs.filterNot { it.isPinned } }
+
+    Box(
         modifier = modifier
             .fillMaxSize()
-            .background(colors.bgSubtle)
+            .background(colors.bgSidebar)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = { if (confirmClear) confirmClear = false },
+            )
             .statusBarsPadding()
             .navigationBarsPadding()
             .testTag("vertical_tab_switcher"),
     ) {
-        // Header bar
-        Row(
+        Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .widthIn(max = 680.dp)
-                .align(Alignment.CenterHorizontally)
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .fillMaxSize()
+                .widthIn(max = 720.dp)
+                .align(Alignment.TopCenter),
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                BasicText(
-                    text = "Tabs",
-                    style = SoodohType.Heading.copy(color = colors.textDefault),
-                )
-                BasicText(
-                    text = if (tabs.size == 1) "1 open tab" else "${tabs.size} open tabs",
-                    style = SoodohType.Caption.copy(color = colors.textMuted),
-                )
-            }
-            if (tabs.size > 1) {
+            // Editorial header
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    BasicText(
+                        text = "Tabs",
+                        style = SoodohType.Heading.copy(
+                            color = colors.textDefault,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(colors.bgCard)
+                            .border(SoodohMetrics.HairlineThin, colors.borderDefault, CircleShape)
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    ) {
+                        BasicText(
+                            text = "${tabs.size}",
+                            style = SoodohType.Tabular.copy(
+                                color = colors.textSubtle,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                        )
+                    }
+                }
+
+                if (onOpenArchive != null && archivedCount > 0) {
+                    TactileIconButton(
+                        icon = PixelIcons.History,
+                        contentDescription = "Archived tabs ($archivedCount)",
+                        variant = TactileButtonVariant.Soft,
+                        onClick = onOpenArchive,
+                        iconSize = 14.dp,
+                        visualSize = 32.dp,
+                    )
+                }
+
+                if (tabs.size > 1) {
+                    AnimatedContent(
+                        targetState = confirmClear,
+                        transitionSpec = { fadeIn(tween(120)) togetherWith fadeOut(tween(100)) },
+                        label = "clear_all_confirm",
+                    ) { armed ->
+                        if (armed) {
+                            TactileLabelButton(
+                                label = "Confirm",
+                                variant = TactileButtonVariant.Danger,
+                                size = TactileButtonSize.Compact,
+                                onClick = {
+                                    confirmClear = false
+                                    onCloseAll()
+                                },
+                                modifier = Modifier.testTag("switcher_clear_all_confirm"),
+                            )
+                        } else {
+                            TactileLabelButton(
+                                label = "Close all",
+                                variant = TactileButtonVariant.DangerSoft,
+                                size = TactileButtonSize.Compact,
+                                onClick = { confirmClear = true },
+                                modifier = Modifier.testTag("switcher_clear_all"),
+                            )
+                        }
+                    }
+                }
+
                 TactileLabelButton(
-                    label = "Clear",
-                    variant = TactileButtonVariant.DangerSoft,
+                    label = "Done",
+                    variant = TactileButtonVariant.Primary,
                     size = TactileButtonSize.Compact,
-                    onClick = onCloseAll,
-                    modifier = Modifier.testTag("switcher_clear_all"),
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("switcher_done"),
                 )
             }
-            TactileLabelButton(
-                label = "Done",
-                variant = TactileButtonVariant.Primary,
-                size = TactileButtonSize.Compact,
-                onClick = onDismiss,
-                modifier = Modifier.testTag("switcher_done"),
+
+            // Optional search bar when many tabs are open
+            if (tabs.size > 6) {
+                SoodohInputField(
+                    value = searchQuery,
+                    placeholder = "Search ${tabs.size} tabs",
+                    onValueChange = { searchQuery = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .padding(bottom = 6.dp),
+                )
+            }
+
+            // Pinned tab strip
+            if (pinnedTabs.isNotEmpty()) {
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(pinnedTabs, key = { "pin_${it.id}" }) { tab ->
+                        PinnedTabPill(
+                            tab = tab,
+                            isActive = tab.id == activeTabId,
+                            onClick = { onSelectTab(tab.id) },
+                            onUnpin = onTogglePinTab?.let { fn -> { fn(tab.id) } },
+                        )
+                    }
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(SoodohMetrics.HairlineThin)
+                    .background(colors.borderDefault),
             )
-        }
 
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(SoodohMetrics.HairlineThin)
-                .background(colors.borderDefault),
-        )
-
-        // Vertical stack of tab cards
-        LazyColumn(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .widthIn(max = 680.dp)
-                .align(Alignment.CenterHorizontally),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            items(tabs, key = { it.id }) { tab ->
-                TabCardRow(
-                    tab = tab,
-                    isActive = tab.id == activeTabId,
-                    onClick = { onSelectTab(tab.id) },
-                    onClose = { onCloseTab(tab.id) },
-                )
+            // 2-column visual tab card grid
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(2),
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 92.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                items(regularTabs, key = { it.id }) { tab ->
+                    TabGridCard(
+                        tab = tab,
+                        isActive = tab.id == activeTabId,
+                        onClick = { onSelectTab(tab.id) },
+                        onClose = {
+                            confirmClear = false
+                            onCloseTab(tab.id)
+                        },
+                        onTogglePin = onTogglePinTab?.let { fn -> { fn(tab.id) } },
+                        modifier = Modifier.animateItem(
+                            fadeInSpec = SoodohMotion.snappySpring(),
+                            fadeOutSpec = tween(140),
+                            placementSpec = SoodohMotion.snappySpring(),
+                        ),
+                    )
+                }
             }
         }
 
+        // Subtle bottom fade behind dock
         Box(
             modifier = Modifier
+                .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .height(SoodohMetrics.HairlineThin)
-                .background(colors.borderDefault),
+                .height(84.dp)
+                .background(
+                    Brush.verticalGradient(
+                        0f to Color.Transparent,
+                        0.55f to colors.bgSidebar.copy(alpha = 0.92f),
+                        1f to colors.bgSidebar,
+                    ),
+                ),
         )
 
-        // Bottom actions
+        // Floating bottom dock
         Row(
             modifier = Modifier
-                .fillMaxWidth()
-                .widthIn(max = 680.dp)
-                .align(Alignment.CenterHorizontally)
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            TactileLabelButton(
-                label = "New tab",
-                leadingIcon = PixelIcons.Plus,
-                variant = TactileButtonVariant.Primary,
-                size = TactileButtonSize.Large,
-                onClick = onNewTab,
+            val dockShape = remember { CircleShape }
+            Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .testTag("switcher_new_tab"),
-            )
-            TactileLabelButton(
-                label = "Private tab",
-                leadingIcon = PixelIcons.Shield,
-                variant = TactileButtonVariant.Soft,
-                size = TactileButtonSize.Large,
-                onClick = onNewPrivateTab,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("switcher_new_private_tab"),
-            )
+                    .height(46.dp)
+                    .shadow(8.dp, dockShape, ambientColor = colors.shadowAmbient, spotColor = colors.shadowSpot)
+                    .clip(dockShape)
+                    .background(colors.bgCard)
+                    .border(SoodohMetrics.Hairline, colors.borderDarker, dockShape)
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TactileLabelButton(
+                    label = "New tab",
+                    leadingIcon = PixelIcons.Plus,
+                    variant = TactileButtonVariant.Primary,
+                    size = TactileButtonSize.Compact,
+                    onClick = onNewTab,
+                    modifier = Modifier
+                        .height(38.dp)
+                        .testTag("switcher_new_tab"),
+                )
+                TactileLabelButton(
+                    label = "Private",
+                    leadingIcon = PixelIcons.Shield,
+                    variant = TactileButtonVariant.Soft,
+                    size = TactileButtonSize.Compact,
+                    onClick = onNewPrivateTab,
+                    modifier = Modifier
+                        .height(38.dp)
+                        .testTag("switcher_new_private_tab"),
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun TabCardRow(
+private fun PinnedTabPill(
+    tab: TabState,
+    isActive: Boolean,
+    onClick: () -> Unit,
+    onUnpin: (() -> Unit)?,
+) {
+    val colors = Soodoh.colors
+    val shape = remember { RoundedCornerShape(10.dp) }
+    val interaction = remember { MutableInteractionSource() }
+    val borderColor by animateColorAsState(
+        targetValue = if (isActive) colors.brand500 else colors.borderDefault,
+        animationSpec = SoodohMotion.snappySpring(),
+        label = "pinned_pill_border",
+    )
+
+    Row(
+        modifier = Modifier
+            .height(34.dp)
+            .soodohPress(interaction, targetScale = 0.95f)
+            .clip(shape)
+            .background(colors.bgCard)
+            .border(
+                width = if (isActive) 1.5.dp else SoodohMetrics.HairlineThin,
+                color = borderColor,
+                shape = shape,
+            )
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+            )
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (tab.isNewTab) {
+            SoodohIcon(
+                imageVector = PixelIcons.Home,
+                contentDescription = null,
+                tint = colors.textSubtle,
+                modifier = Modifier.size(13.dp),
+            )
+        } else {
+            SiteFavicon(
+                domainOrUrl = tab.domain,
+                fallbackLabel = tab.title.firstOrNull()?.uppercase(),
+                size = 15.dp,
+                cornerRadius = 4.dp,
+            )
+        }
+        BasicText(
+            text = tab.title.ifBlank { if (tab.isNewTab) "Home" else tab.domain },
+            style = SoodohType.Caption.copy(
+                color = colors.textDefault,
+                fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
+            ),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (onUnpin != null) {
+            Box(
+                modifier = Modifier
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onUnpin),
+                contentAlignment = Alignment.Center,
+            ) {
+                SoodohIcon(
+                    imageVector = PixelIcons.Pin,
+                    contentDescription = "Unpin tab",
+                    tint = colors.textMuted,
+                    modifier = Modifier.size(11.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TabGridCard(
     tab: TabState,
     isActive: Boolean,
     onClick: () -> Unit,
     onClose: () -> Unit,
+    onTogglePin: (() -> Unit)?,
+    modifier: Modifier = Modifier,
 ) {
     val colors = Soodoh.colors
+    val haptics = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val cardShape = remember { RoundedCornerShape(16.dp) }
     val interaction = remember { MutableInteractionSource() }
-    val hovered by interaction.collectIsHoveredAsState()
-    val cardShape = remember { RoundedCornerShape(SoodohRadii.Card) }
 
-    Box(
-        modifier = Modifier
+    val settleX = remember(tab.id) { Animatable(0f) }
+    var dragging by remember(tab.id) { mutableStateOf(false) }
+    var rawDx by remember(tab.id) { mutableFloatStateOf(0f) }
+    var closing by remember(tab.id) { mutableStateOf(false) }
+    val dismissThresholdPx = with(density) { 88.dp.toPx() }
+    val flyOutPx = with(density) { 260.dp.toPx() }
+
+    val effectiveX = if (dragging) rawDx else settleX.value
+    val dragFraction = (abs(effectiveX) / flyOutPx).coerceIn(0f, 1f)
+
+    val previewTint = remember(tab.domain, tab.themeColor, tab.isPrivate, tab.isNewTab, colors.bgInputSoft, colors.isLight) {
+        when {
+            tab.themeColor != null -> lerp(colors.bgCard, Color(tab.themeColor), if (colors.isLight) 0.14f else 0.24f)
+            tab.isPrivate -> lerp(colors.bgCard, Color(0xFF3F3F46), if (colors.isLight) 0.10f else 0.35f)
+            tab.isNewTab -> colors.bgInputSoft
+            else -> {
+                val hues = floatArrayOf(14f, 204f, 152f, 260f, 38f, 326f)
+                val accent = Color.hsv(
+                    hue = hues[abs(tab.domain.hashCode()) % hues.size],
+                    saturation = if (colors.isLight) 0.30f else 0.28f,
+                    value = if (colors.isLight) 0.94f else 0.56f,
+                )
+                lerp(colors.bgCard, accent, if (colors.isLight) 0.12f else 0.20f)
+            }
+        }
+    }
+
+    val borderColor = if (isActive) colors.brand500 else colors.borderDefault
+    val titleText = remember(tab.title, tab.domain, tab.isNewTab, tab.isPrivate) {
+        when {
+            tab.isNewTab && tab.isPrivate -> "Private Tab"
+            tab.isNewTab -> "Home"
+            tab.title.isNotBlank() -> tab.title
+            else -> tab.domain.ifBlank { "Tab" }
+        }
+    }
+    val subText = remember(tab.domain, tab.url, tab.isNewTab) {
+        if (tab.isNewTab) "Speed dial" else tab.domain.removePrefix("www.").ifBlank { tab.url }
+    }
+
+    Column(
+        modifier = modifier
             .fillMaxWidth()
-            .height(62.dp)
+            .height(148.dp)
+            .graphicsLayer {
+                translationX = effectiveX
+                rotationZ = (effectiveX / flyOutPx) * 4.5f
+                alpha = (1f - dragFraction * 0.85f).coerceIn(0f, 1f)
+            }
+            .soodohPress(interaction, targetScale = 0.96f)
+            .shadow(
+                elevation = if (isActive) 5.dp else 2.dp,
+                shape = cardShape,
+                ambientColor = colors.shadowAmbient,
+                spotColor = colors.shadowSpot,
+            )
             .clip(cardShape)
-            .background(if (isActive) colors.bgCard else if (hovered) colors.stateGhostHover else colors.bgCard)
+            .background(colors.bgCard)
             .border(
-                width = if (isActive) SoodohMetrics.Hairline else SoodohMetrics.HairlineThin,
-                color = if (isActive) colors.borderDarker else colors.borderDefault,
+                width = if (isActive) 1.5.dp else SoodohMetrics.HairlineThin,
+                color = borderColor,
                 shape = cardShape,
             )
-            .hoverable(interactionSource = interaction)
+            .pointerInput(tab.id) {
+                detectHorizontalDragGestures(
+                    onDragStart = {
+                        if (closing) return@detectHorizontalDragGestures
+                        dragging = true
+                        rawDx = settleX.value
+                    },
+                    onDragEnd = {
+                        if (closing) return@detectHorizontalDragGestures
+                        val dx = rawDx
+                        dragging = false
+                        if (abs(dx) >= dismissThresholdPx) {
+                            closing = true
+                            val dir = if (dx >= 0f) 1f else -1f
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            scope.launch {
+                                settleX.snapTo(dx)
+                                settleX.animateTo(dir * flyOutPx, tween(130))
+                                onClose()
+                            }
+                        } else {
+                            scope.launch {
+                                settleX.snapTo(dx)
+                                settleX.animateTo(0f, SoodohMotion.snappySpring())
+                            }
+                        }
+                    },
+                    onDragCancel = {
+                        if (!closing) {
+                            val dx = rawDx
+                            dragging = false
+                            scope.launch {
+                                settleX.snapTo(dx)
+                                settleX.animateTo(0f, SoodohMotion.snappySpring())
+                            }
+                        }
+                    },
+                    onHorizontalDrag = { change, amount ->
+                        if (closing) return@detectHorizontalDragGestures
+                        change.consume()
+                        rawDx += amount
+                    },
+                )
+            }
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -210,29 +557,21 @@ private fun TabCardRow(
             )
             .testTag("tab_card_${tab.id}"),
     ) {
-        // Strict #FA500F accent reserved for active tab indicator
-        if (isActive) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .width(3.dp)
-                    .fillMaxHeight()
-                    .background(colors.brand500),
-            )
-        }
-
-        Row(
+        // Preview header well
+        Box(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(start = 14.dp, end = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                .fillMaxWidth()
+                .weight(1f)
+                .background(previewTint),
         ) {
+            // Centered crisp brand emblem / favicon
             Box(
                 modifier = Modifier
-                    .size(32.dp)
-                    .clip(RoundedCornerShape(SoodohRadii.Favicon + 2.dp))
-                    .background(colors.bgInputSoft),
+                    .align(Alignment.Center)
+                    .size(46.dp)
+                    .shadow(2.dp, RoundedCornerShape(12.dp), ambientColor = colors.shadowAmbient, spotColor = colors.shadowSpot)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.bgCard),
                 contentAlignment = Alignment.Center,
             ) {
                 when {
@@ -240,70 +579,154 @@ private fun TabCardRow(
                         imageVector = PixelIcons.Shield,
                         contentDescription = "Private tab",
                         tint = colors.textSubtle,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(22.dp),
                     )
                     tab.isNewTab -> SoodohIcon(
                         imageVector = PixelIcons.Home,
-                        contentDescription = "New tab",
+                        contentDescription = "Home",
                         tint = colors.textSubtle,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(22.dp),
                     )
                     else -> SiteFavicon(
                         domainOrUrl = tab.domain,
                         fallbackLabel = tab.title.firstOrNull()?.uppercase(),
-                        size = 18.dp,
-                        cornerRadius = SoodohRadii.Favicon,
+                        size = 28.dp,
+                        cornerRadius = 7.dp,
                     )
                 }
             }
 
-            Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    BasicText(
-                        text = tab.title.ifBlank { if (tab.isNewTab) "New Tab" else tab.domain },
-                        style = SoodohType.Body.copy(
-                            color = colors.textDefault,
-                            fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
-                        ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
+            // Top-left active / private / pin badges
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (isActive) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(colors.brand500),
                     )
-                    if (tab.isPrivate) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(5.dp))
-                                .background(colors.bgInputSoft)
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                        ) {
-                            BasicText(
-                                text = "Private",
-                                style = SoodohType.Caption.copy(color = colors.textSubtle),
-                            )
-                        }
+                }
+                if (tab.isPrivate) {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(colors.bgCard.copy(alpha = 0.92f))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        BasicText(
+                            text = "Private",
+                            style = SoodohType.Caption.copy(color = colors.textSubtle, fontSize = 9.5.sp),
+                        )
                     }
                 }
+            }
+
+            // Top-right actions (pin & close)
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (onTogglePin != null && !tab.isNewTab) {
+                    Box(
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .background(colors.bgCard.copy(alpha = 0.88f))
+                            .clickable(onClick = onTogglePin),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        SoodohIcon(
+                            imageVector = PixelIcons.Pin,
+                            contentDescription = "Pin tab",
+                            tint = colors.textMuted,
+                            modifier = Modifier.size(11.dp),
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .size(24.dp)
+                        .clip(CircleShape)
+                        .background(colors.bgCard.copy(alpha = 0.90f))
+                        .clickable(onClick = onClose),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    SoodohIcon(
+                        imageVector = PixelIcons.Close,
+                        contentDescription = "Close tab",
+                        tint = colors.textDefault,
+                        modifier = Modifier.size(11.dp),
+                    )
+                }
+            }
+
+            if (tab.isLoading) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .height(2.dp)
+                        .background(colors.basicGrayAlpha8),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(tab.loadProgress.coerceIn(0.08f, 0.98f))
+                            .fillMaxHeight()
+                            .background(colors.brand500),
+                    )
+                }
+            }
+        }
+
+        // Card footer with crisp title & host
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colors.bgCard)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            BasicText(
+                text = titleText,
+                style = SoodohType.Label.copy(
+                    color = colors.textDefault,
+                    fontSize = 12.5.sp,
+                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (!tab.isNewTab && tab.isSecure) {
+                    SoodohIcon(
+                        imageVector = PixelIcons.Lock,
+                        contentDescription = null,
+                        tint = colors.textMuted,
+                        modifier = Modifier.size(9.5.dp),
+                    )
+                }
                 BasicText(
-                    text = if (tab.isNewTab) "soodoh://newtab" else tab.domain.ifBlank { tab.url },
-                    style = SoodohType.Caption.copy(color = colors.textMuted),
+                    text = subText,
+                    style = SoodohType.Caption.copy(
+                        color = colors.textMuted,
+                        fontSize = 10.5.sp,
+                    ),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-
-            // Secondary row action subtly visible on touch and crisp on hover/active
-            val closeAlpha = if (hovered || isActive) 1f else 0.65f
-            TactileIconButton(
-                icon = PixelIcons.Close,
-                contentDescription = "Close tab",
-                onClick = onClose,
-                iconSize = 14.dp,
-                visualSize = 28.dp,
-                modifier = Modifier.alpha(closeAlpha),
-            )
         }
     }
 }

@@ -33,6 +33,9 @@ import androidx.compose.ui.unit.IntOffset
 object SoodohMotion {
     const val PRESS_SCALE = 0.97f
 
+    /** Single shared press-and-hold delay used consistently across tabs, Speed Dial, and folders. */
+    const val HOLD_GESTURE_DELAY_MS = 260L
+
     /** Balanced, fluid sheet, panel, and layout spring. */
     fun <T> smoothSpring(): SpringSpec<T> = spring(
         dampingRatio = 0.86f,

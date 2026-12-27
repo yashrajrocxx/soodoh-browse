@@ -73,8 +73,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
-private const val TAB_HOLD_DELAY_MS = 200L
-
 /**
  * Compact compact top tab bar with tight consistent spacing above the webpage:
  *  - No inline close (×) button - swipe up OR down on any tab chip to close it smoothly
@@ -392,7 +390,7 @@ private fun TopTabChip(
                     pressed = true
 
                     val holdJob = scope.launch {
-                        delay(TAB_HOLD_DELAY_MS)
+                        delay(SoodohMotion.HOLD_GESTURE_DELAY_MS)
                         if (!draggingLocal && !cancelledByScroll && !closing) {
                             holdTriggered = true
                             pressed = false

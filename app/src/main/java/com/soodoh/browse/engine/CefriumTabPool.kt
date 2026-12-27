@@ -4,7 +4,9 @@ import android.graphics.Outline
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,20 +15,28 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -40,8 +50,14 @@ import com.cefrium.CefriumPermissionRequest
 import com.cefrium.CefriumSslError
 import com.soodoh.browse.state.TabError
 import com.soodoh.browse.state.TabState as UiTabState
+import com.soodoh.browse.ui.components.SoodohIcon
+import com.soodoh.browse.ui.icons.PixelIcons
+import com.soodoh.browse.ui.motion.SoodohMotion
 import com.soodoh.browse.ui.theme.Soodoh
+import com.soodoh.browse.ui.theme.SoodohMetrics
 import com.soodoh.browse.ui.theme.SoodohType
+import android.os.Handler
+import android.os.Looper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -63,6 +79,8 @@ class CefriumTabPool {
     private val lastLoadedVersion = mutableMapOf<String, Pair<Int, Int>>() // navVersion to reloadNonce
     private val lastDesktopState = mutableMapOf<String, Boolean>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingReapRunnable: Runnable? = null
 
     var onStateUpdate: ((
         tabId: String,
@@ -86,7 +104,12 @@ class CefriumTabPool {
     var onDownloadEvent: ((tabId: String, event: DownloadEvent) -> Unit)? = null
     var onFindResult: ((tabId: String, total: Int, activeOrdinal: Int) -> Unit)? = null
     var onThemeColorChanged: ((tabId: String, colorArgb: Int?) -> Unit)? = null
+    var onFullscreenChanged: ((tabId: String, fullscreen: Boolean) -> Unit)? = null
     var onCreateWindow: ((targetUrl: String, isPrivate: Boolean) -> Unit)? = null
+    /** Called when a real popup browser should be adopted directly by a new tab ID. Returns new tab ID or null. */
+    var onAdoptPopupTab: ((targetUrl: String, isPrivate: Boolean) -> String?)? = null
+    /** Called when an adopted popup calls window.close(). */
+    var onClosePopupTab: ((tabId: String) -> Unit)? = null
     var onPermissionRequest: ((tabId: String, request: CefriumPermissionRequest) -> Unit)? = null
     var onPermissionRequestCanceled: ((tabId: String, request: CefriumPermissionRequest) -> Unit)? = null
     var onJsDialog: ((
@@ -116,7 +139,19 @@ class CefriumTabPool {
         }
 
         val tabId = tab.id
-        val delegate = object : SoodohTabDelegate {
+        val session = SoodohEngine.createSession(private = tab.isPrivate)
+        attachSessionDelegate(tabId, session)
+        sessions[tabId] = session
+        lastDesktopState[tabId] = tab.isDesktopMode
+        if (tab.isDesktopMode) {
+            session.applyDesktopMode(true, reload = false)
+        }
+        observeSessionState(tabId, session)
+        return session
+    }
+
+    private fun attachSessionDelegate(tabId: String, session: SoodohTabSession) {
+        session.delegate = object : SoodohTabDelegate {
             override fun onPermissionRequest(session: SoodohTabSession, request: CefriumPermissionRequest) {
                 val handler = this@CefriumTabPool.onPermissionRequest
                 if (handler != null) handler(tabId, request) else request.deny()
@@ -134,11 +169,8 @@ class CefriumTabPool {
                 callback: CefriumBrowser.JsDialogCallback,
             ) {
                 val handler = this@CefriumTabPool.onJsDialog
-                if (handler != null) {
-                    handler(tabId, type, message, defaultPrompt, callback)
-                } else {
-                    callback.continueDialog(false, "")
-                }
+                if (handler != null) handler(tabId, type, message, defaultPrompt, callback)
+                else callback.continueDialog(false, "")
             }
 
             override fun onSslError(
@@ -165,6 +197,24 @@ class CefriumTabPool {
                 return false
             }
 
+            override fun onCreateWindowPopup(
+                session: SoodohTabSession,
+                popupBrowser: CefriumBrowser,
+                targetUrl: String,
+                userGesture: Boolean,
+            ): Boolean {
+                val adopt = this@CefriumTabPool.onAdoptPopupTab ?: return false
+                val newTabId = adopt(targetUrl, session.isPrivate) ?: return false
+                val newSession = SoodohEngine.createSession(private = session.isPrivate)
+                attachSessionDelegate(newTabId, newSession)
+                newSession.adoptPopupBrowser(popupBrowser, targetUrl, session.attachedActivityOrNull())
+                sessions[newTabId] = newSession
+                lastLoadedVersion[newTabId] = 1 to 0
+                lastDesktopState[newTabId] = false
+                observeSessionState(newTabId, newSession)
+                return true
+            }
+
             override fun onCreateWindow(
                 session: SoodohTabSession,
                 targetUrl: String,
@@ -173,6 +223,10 @@ class CefriumTabPool {
                 val handler = this@CefriumTabPool.onCreateWindow ?: return false
                 handler(targetUrl, session.isPrivate)
                 return true
+            }
+
+            override fun onCloseWindow(session: SoodohTabSession) {
+                this@CefriumTabPool.onClosePopupTab?.invoke(tabId)
             }
 
             override fun onDownloadEvent(session: SoodohTabSession, event: DownloadEvent) {
@@ -185,6 +239,10 @@ class CefriumTabPool {
 
             override fun onThemeColorChanged(session: SoodohTabSession, colorArgb: Int?) {
                 this@CefriumTabPool.onThemeColorChanged?.invoke(tabId, colorArgb)
+            }
+
+            override fun onFullscreenChanged(session: SoodohTabSession, fullscreen: Boolean) {
+                this@CefriumTabPool.onFullscreenChanged?.invoke(tabId, fullscreen)
             }
 
             override fun onScrollStarted(session: SoodohTabSession, scrollY: Int, maxScrollY: Int) {
@@ -216,14 +274,10 @@ class CefriumTabPool {
                 }
             }
         }
+    }
 
-        val session = SoodohEngine.createSession(private = tab.isPrivate, delegate = delegate)
-        sessions[tabId] = session
-        lastDesktopState[tabId] = tab.isDesktopMode
-        if (tab.isDesktopMode) {
-            session.applyDesktopMode(true, reload = false)
-        }
-
+    private fun observeSessionState(tabId: String, session: SoodohTabSession) {
+        collectorJobs.remove(tabId)?.cancel()
         collectorJobs[tabId] = scope.launch {
             session.state.collect { engineState ->
                 val errorObj = engineState.lastError?.let { msg ->
@@ -246,8 +300,6 @@ class CefriumTabPool {
                 )
             }
         }
-
-        return session
     }
 
     fun syncLoadIfNeeded(session: SoodohTabSession, tab: UiTabState) {
@@ -257,7 +309,8 @@ class CefriumTabPool {
         when {
             prev == null -> {
                 lastLoadedVersion[tab.id] = version
-                if (session.state.value.url != tab.url) {
+                // Never clobber an adopted popup browser or an in-flight redirect.
+                if (!session.wasAdoptedPopup() && session.state.value.url != tab.url) {
                     session.loadUrl(tab.url)
                 }
             }
@@ -306,6 +359,10 @@ class CefriumTabPool {
         sessions[tabId]?.clearFind()
     }
 
+    fun exitFullscreen(tabId: String) {
+        sessions[tabId]?.exitFullscreen()
+    }
+
     fun onResume(tabId: String?) {
         tabId?.let { sessions[it]?.onResume() }
     }
@@ -322,18 +379,29 @@ class CefriumTabPool {
     }
 
     fun destroyTabs(tabIds: List<String>) {
+        if (tabIds.isEmpty()) return
+        val toClose = mutableListOf<SoodohTabSession>()
         tabIds.forEach { id ->
             collectorJobs.remove(id)?.cancel()
             lastLoadedVersion.remove(id)
             lastDesktopState.remove(id)
-            sessions.remove(id)?.close()
+            sessions.remove(id)?.let { toClose.add(it) }
         }
-        if (tabIds.isNotEmpty()) {
-            SoodohEngine.reapIdleRenderers()
-        }
+        if (toClose.isEmpty()) return
+        // Defer native browser teardown & renderer reaping briefly so closing to Home
+        // animates at full display refresh rate without blocking frame 0.
+        pendingReapRunnable?.let { mainHandler.removeCallbacks(it) }
+        mainHandler.postDelayed({
+            toClose.forEach { runCatching { it.close() } }
+            val r = Runnable { SoodohEngine.reapIdleRenderers() }
+            pendingReapRunnable = r
+            mainHandler.postDelayed(r, 120L)
+        }, 220L)
     }
 
     fun destroyAll() {
+        pendingReapRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingReapRunnable = null
         collectorJobs.values.forEach { it.cancel() }
         collectorJobs.clear()
         sessions.values.forEach { it.close() }
@@ -357,9 +425,30 @@ fun BrowserViewport(
     findStepNonce: Int,
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
+    isFullscreen: Boolean = false,
 ) {
     val tokens = Soodoh.tokens
-    val cornerRadiusPx = with(LocalDensity.current) { 16.dp.toPx() }
+    val colors = Soodoh.colors
+    val density = LocalDensity.current
+    val cornerRadiusPx = with(density) { 16.dp.toPx() }
+    val pullMaxOffsetPx = with(density) { 74.dp.toPx() }
+
+    var pullProgress by remember(tab.id) { mutableFloatStateOf(0f) }
+    var pullArmed by remember(tab.id) { mutableStateOf(false) }
+    var pullRefreshing by remember(tab.id) { mutableStateOf(false) }
+    val targetPull = if (pullRefreshing) 0.78f else pullProgress
+    val animatedPull by animateFloatAsState(
+        targetValue = targetPull,
+        animationSpec = SoodohMotion.snappySpring(),
+        label = "pull_refresh_progress",
+    )
+
+    LaunchedEffect(pullRefreshing) {
+        if (pullRefreshing) {
+            kotlinx.coroutines.delay(550L)
+            pullRefreshing = false
+        }
+    }
 
     LaunchedEffect(tab.id) {
         pool.activeTabId = tab.id
@@ -383,49 +472,121 @@ fun BrowserViewport(
             .fillMaxSize()
             .background(tokens.canvas),
     ) {
-        AndroidView(
-            factory = { ctx ->
-                SoodohEngineView(ctx).apply {
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                    )
-                    outlineProvider = object : ViewOutlineProvider() {
-                        override fun getOutline(view: View, outline: Outline) {
-                            if (view.width <= 0 || view.height <= 0) return
-                            outline.setRoundRect(0, 0, view.width, (view.height + cornerRadiusPx).toInt(), cornerRadiusPx)
+        key(tab.id) {
+            AndroidView(
+                factory = { ctx ->
+                    SoodohEngineView(ctx).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                        )
+                        outlineProvider = object : ViewOutlineProvider() {
+                            override fun getOutline(view: View, outline: Outline) {
+                                if (view.width <= 0 || view.height <= 0) return
+                                outline.setRoundRect(0, 0, view.width, (view.height + cornerRadiusPx).toInt(), cornerRadiusPx)
+                            }
                         }
+                        clipToOutline = !isFullscreen
+                        onFallbackDrag = { dyPx ->
+                            pool.onFallbackDrag?.invoke(tab.id, dyPx)
+                        }
+                        onFallbackDragEnd = { yVelocity ->
+                            pool.onFallbackDragEnd?.invoke(tab.id, yVelocity)
+                        }
+                        onPullProgress = { p, armed ->
+                            if (!pullRefreshing) {
+                                pullProgress = p
+                                pullArmed = armed
+                            }
+                        }
+                        onPullRelease = { shouldRefresh ->
+                            pullProgress = 0f
+                            pullArmed = false
+                            if (shouldRefresh) {
+                                pullRefreshing = true
+                            }
+                        }
+                        val session = pool.sessionFor(tab)
+                        attach(session)
+                        pool.syncLoadIfNeeded(session, tab)
                     }
-                    clipToOutline = true
-                    onFallbackDrag = { dyPx ->
+                },
+                update = { engineView ->
+                    engineView.clipToOutline = !isFullscreen
+                    engineView.onFallbackDrag = { dyPx ->
                         pool.onFallbackDrag?.invoke(tab.id, dyPx)
                     }
-                    onFallbackDragEnd = { yVelocity ->
+                    engineView.onFallbackDragEnd = { yVelocity ->
                         pool.onFallbackDragEnd?.invoke(tab.id, yVelocity)
                     }
+                    engineView.onPullProgress = { p, armed ->
+                        if (!pullRefreshing) {
+                            pullProgress = p
+                            pullArmed = armed
+                        }
+                    }
+                    engineView.onPullRelease = { shouldRefresh ->
+                        pullProgress = 0f
+                        pullArmed = false
+                        if (shouldRefresh) {
+                            pullRefreshing = true
+                        }
+                    }
                     val session = pool.sessionFor(tab)
-                    attach(session)
+                    engineView.attach(session)
                     pool.syncLoadIfNeeded(session, tab)
-                }
-            },
-            update = { engineView ->
-                engineView.onFallbackDrag = { dyPx ->
-                    pool.onFallbackDrag?.invoke(tab.id, dyPx)
-                }
-                engineView.onFallbackDragEnd = { yVelocity ->
-                    pool.onFallbackDragEnd?.invoke(tab.id, yVelocity)
-                }
-                val session = pool.sessionFor(tab)
-                engineView.attach(session)
-                pool.syncLoadIfNeeded(session, tab)
-            },
-            onRelease = { engineView ->
-                engineView.onFallbackDrag = null
-                engineView.onFallbackDragEnd = null
-                engineView.detach()
-            },
-            modifier = Modifier.fillMaxSize(),
-        )
+                },
+                onRelease = { engineView ->
+                    engineView.onFallbackDrag = null
+                    engineView.onFallbackDragEnd = null
+                    engineView.onPullProgress = null
+                    engineView.onPullRelease = null
+                    engineView.detach()
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        // Mature rubber-band pull-to-refresh indicator (release past threshold to reload)
+        if (!isFullscreen && animatedPull > 0.02f) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .graphicsLayer {
+                        translationY = (animatedPull * pullMaxOffsetPx) - 18.dp.toPx()
+                        alpha = (animatedPull * 1.8f).coerceIn(0f, 1f)
+                        val s = 0.78f + animatedPull * 0.22f
+                        scaleX = s
+                        scaleY = s
+                    }
+                    .size(40.dp)
+                    .shadow(
+                        elevation = 8.dp,
+                        shape = CircleShape,
+                        ambientColor = colors.shadowAmbient,
+                        spotColor = colors.shadowSpot,
+                    )
+                    .clip(CircleShape)
+                    .background(if (pullArmed || pullRefreshing) colors.brand500 else colors.bgCard)
+                    .border(
+                        width = SoodohMetrics.Hairline,
+                        color = if (pullArmed || pullRefreshing) colors.brand500 else colors.borderDarker,
+                        shape = CircleShape,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                SoodohIcon(
+                    imageVector = PixelIcons.Reload,
+                    contentDescription = "Pull to refresh",
+                    tint = if (pullArmed || pullRefreshing) colors.onBrand else colors.textDefault,
+                    modifier = Modifier
+                        .size(16.dp)
+                        .graphicsLayer {
+                            rotationZ = if (pullRefreshing) 360f else animatedPull * 300f
+                        },
+                )
+            }
+        }
 
         tab.error?.let { err ->
             Column(

@@ -419,4 +419,50 @@ object PixelIcons {
             rect(10f, 17f, 2f, 4f)
         }
     }
+
+    val Folder: ImageVector by lazy {
+        px("px_folder") {
+            rect(3f, 5f, 7f, 2f)
+            rect(10f, 7f, 11f, 2f)
+            rect(3f, 7f, 2f, 12f)
+            rect(19f, 9f, 2f, 10f)
+            rect(3f, 17f, 18f, 2f)
+        }
+    }
+
+    val FolderPlus: ImageVector by lazy {
+        px("px_folder_plus") {
+            rect(3f, 5f, 7f, 2f)
+            rect(10f, 7f, 11f, 2f)
+            rect(3f, 7f, 2f, 12f)
+            rect(19f, 9f, 2f, 10f)
+            rect(3f, 17f, 18f, 2f)
+            rect(11f, 10f, 2f, 6f)
+            rect(9f, 12f, 6f, 2f)
+        }
+    }
+
+    val ChevronUp: ImageVector by lazy {
+        px("px_chevron_up") {
+            rect(11f, 8f, 2f, 2f)
+            rect(9f, 10f, 2f, 2f)
+            rect(13f, 10f, 2f, 2f)
+            rect(7f, 12f, 2f, 2f)
+            rect(15f, 12f, 2f, 2f)
+            rect(5f, 14f, 2f, 2f)
+            rect(17f, 14f, 2f, 2f)
+        }
+    }
+
+    val ChevronDown: ImageVector by lazy {
+        px("px_chevron_down") {
+            rect(5f, 8f, 2f, 2f)
+            rect(17f, 8f, 2f, 2f)
+            rect(7f, 10f, 2f, 2f)
+            rect(15f, 10f, 2f, 2f)
+            rect(9f, 12f, 2f, 2f)
+            rect(13f, 12f, 2f, 2f)
+            rect(11f, 14f, 2f, 2f)
+        }
+    }
 }

@@ -124,6 +124,7 @@ object SoodohEngine {
         config = engineConfig
         FaviconCache.init(appCtx)
         SoodohPreferences.init(appCtx)
+        SoodohDownloadManager.init(appCtx)
         AdBlockFilterManager.init(appCtx)
         applyPreInitFlags(engineConfig)
     }

@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -18,11 +19,15 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -32,9 +37,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -55,18 +62,25 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.soodoh.browse.engine.BrowserViewport
 import com.soodoh.browse.engine.CefriumTabPool
 import com.soodoh.browse.engine.DownloadEvent
+import com.soodoh.browse.engine.DownloadStatus
 import com.soodoh.browse.engine.FaviconCache
+import com.soodoh.browse.engine.SoodohDownloadManager
 import com.soodoh.browse.engine.SoodohEngine
 import com.soodoh.browse.engine.SoodohPreferences
+import com.soodoh.browse.engine.formatDownloadSpeed
 import com.soodoh.browse.engine.stripTrackingParams
 import com.soodoh.browse.state.BrowserStore
 import com.soodoh.browse.state.OverlayPanel
@@ -82,6 +96,7 @@ import com.soodoh.browse.ui.components.PendingJsDialogUi
 import com.soodoh.browse.ui.components.PendingPermissionUi
 import com.soodoh.browse.ui.components.PendingSslErrorUi
 import com.soodoh.browse.ui.components.PermissionRequestDialog
+import com.soodoh.browse.ui.components.SoodohIcon
 import com.soodoh.browse.ui.components.SslErrorDialog
 import com.soodoh.browse.ui.components.UtilityPanelsHost
 import com.soodoh.browse.ui.components.soodoh.UrlBottomSheet
@@ -93,19 +108,29 @@ import com.soodoh.browse.ui.components.soodoh.SoodohBottomSheet
 import com.soodoh.browse.ui.components.soodoh.SoodohSheetRow
 import com.soodoh.browse.ui.components.soodoh.SoodohSidebar
 import com.soodoh.browse.ui.components.soodoh.SpeedDialHomepage
+import com.soodoh.browse.ui.components.soodoh.TactileButtonSize
 import com.soodoh.browse.ui.components.soodoh.TactileButtonVariant
 import com.soodoh.browse.ui.components.soodoh.TactileIconButton
+import com.soodoh.browse.ui.components.soodoh.TactileLabelButton
 import com.soodoh.browse.ui.components.soodoh.VerticalTabSwitcher
 import com.soodoh.browse.ui.components.soodoh.TopTabBar
 import com.soodoh.browse.ui.icons.PixelIcons
 import com.soodoh.browse.ui.motion.SoodohMotion
+import com.soodoh.browse.ui.motion.soodohPress
 import com.soodoh.browse.ui.theme.Soodoh
 import com.soodoh.browse.ui.theme.SoodohMetrics
+import com.soodoh.browse.ui.theme.SoodohType
 import com.soodoh.browse.ui.theme.SoodohTheme
 import com.soodoh.browse.ui.theme.ThemePreference
 import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        const val ACTION_OPEN_FROM_VIEWER = "com.soodoh.browse.ACTION_OPEN_FROM_VIEWER"
+        const val EXTRA_VIEWER_URL = "extra_viewer_url"
+        const val EXTRA_OPEN_DOWNLOADS = "extra_open_downloads"
+    }
+
     private lateinit var tabPool: CefriumTabPool
     private lateinit var browserStore: BrowserStore
     private lateinit var scrollController: BottomBarScrollController
@@ -115,6 +140,7 @@ class MainActivity : ComponentActivity() {
     private var pendingSslError by mutableStateOf<PendingSslErrorUi?>(null)
     private var pendingContextMenu by mutableStateOf<PendingContextMenuUi?>(null)
     private var downloadBanner by mutableStateOf<DownloadBannerUi?>(null)
+    private var fullscreenTabId by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -164,6 +190,8 @@ class MainActivity : ComponentActivity() {
             }
 
             LaunchedEffect(Unit) {
+                val domains = state.speedDialFolders.flatMap { f -> f.sites.map { it.domain } }
+                FaviconCache.warmUpDomains(domains)
                 // Frame 1 (Speed Dial) is now rendered: warm Chromium on the main-thread idle queue
                 // so the very first tile tap or URL submit starts immediately.
                 SoodohEngine.scheduleIdleWarmUp(applicationContext)
@@ -217,6 +245,8 @@ class MainActivity : ComponentActivity() {
                     },
                     downloadBanner = downloadBanner,
                     onDismissDownloadBanner = { downloadBanner = null },
+                    isFullscreen = fullscreenTabId != null && fullscreenTabId == state.activeTabId,
+                    onFullscreenEffect = { fs -> applyFullscreenWindow(fs) },
                 )
             }
         }
@@ -280,6 +310,19 @@ class MainActivity : ComponentActivity() {
                 isPrivate = isPrivate,
             )
         }
+        tabPool.onAdoptPopupTab = { targetUrl, isPrivate ->
+            browserStore.openNewTab(
+                focusSearch = false,
+                url = targetUrl,
+                switchToIt = true,
+                isPrivate = isPrivate,
+            )
+        }
+        tabPool.onClosePopupTab = { tabId ->
+            browserStore.closeTab(tabId)
+        }
+        SoodohDownloadManager.init(applicationContext)
+        attachDownloadBannerListener()
         tabPool.onPermissionRequest = { tabId, request ->
             pendingPermission = PendingPermissionUi(tabId, request)
         }
@@ -333,6 +376,9 @@ class MainActivity : ComponentActivity() {
         tabPool.onThemeColorChanged = { tabId, argb ->
             browserStore.updateTabThemeColor(tabId, argb)
         }
+        tabPool.onFullscreenChanged = { tabId, fullscreen ->
+            fullscreenTabId = if (fullscreen) tabId else if (fullscreenTabId == tabId) null else fullscreenTabId
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -341,25 +387,72 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
     }
 
+    private fun attachDownloadBannerListener() {
+        SoodohDownloadManager.onBannerEvent = { dl ->
+            downloadBanner = when (dl.status) {
+                DownloadStatus.CONNECTING -> DownloadBannerUi(
+                    id = dl.id.hashCode(),
+                    fileName = dl.fileName,
+                    statusText = "Connecting...",
+                )
+                DownloadStatus.DOWNLOADING -> DownloadBannerUi(
+                    id = dl.id.hashCode(),
+                    fileName = dl.fileName,
+                    statusText = "${(dl.progress * 100).toInt()}% - ${formatDownloadSpeed(dl.speedBytesPerSec)}",
+                )
+                DownloadStatus.COMPLETED -> DownloadBannerUi(
+                    id = dl.id.hashCode(),
+                    fileName = dl.fileName,
+                    statusText = "Saved to Downloads",
+                    isComplete = true,
+                )
+                DownloadStatus.FAILED -> DownloadBannerUi(
+                    id = dl.id.hashCode(),
+                    fileName = dl.fileName,
+                    statusText = dl.errorMessage.ifBlank { "Download failed" },
+                    isError = true,
+                )
+                else -> downloadBanner
+            }
+        }
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_VIEW) {
-            val url = intent.dataString?.takeIf { it.isNotBlank() } ?: return
-            SoodohEngine.preconnect(url)
-            browserStore.openNewTab(focusSearch = false, url = url, switchToIt = true)
+        if (intent?.action == ACTION_OPEN_FROM_VIEWER && intent.getBooleanExtra(EXTRA_OPEN_DOWNLOADS, false)) {
+            browserStore.openPanel(OverlayPanel.DOWNLOADS)
+            return
+        }
+        val url = when (intent?.action) {
+            ACTION_OPEN_FROM_VIEWER -> intent.getStringExtra(EXTRA_VIEWER_URL)
+            Intent.ACTION_VIEW -> intent.dataString
+            else -> null
+        }?.takeIf { it.isNotBlank() } ?: return
+        SoodohEngine.preconnect(url)
+        browserStore.openNewTab(focusSearch = false, url = url, switchToIt = true)
+    }
+
+    private fun applyFullscreenWindow(fullscreen: Boolean) {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (fullscreen) {
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
 
     override fun onResume() {
         super.onResume()
+        attachDownloadBannerListener()
         if (::tabPool.isInitialized && ::browserStore.isInitialized) {
             tabPool.onResume(browserStore.state.value.activeTabId)
         }
     }
 
     override fun onPause() {
-        if (::tabPool.isInitialized && ::browserStore.isInitialized) {
-            tabPool.onPause(browserStore.state.value.activeTabId)
-        }
+        // Keep Chromium SurfaceView alive behind translucent system sheets (Share Sheet, choosers, dialogs).
         super.onPause()
     }
 
@@ -390,6 +483,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        if (::tabPool.isInitialized && ::browserStore.isInitialized && !isChangingConfigurations) {
+            tabPool.onPause(browserStore.state.value.activeTabId)
+        }
         if (::browserStore.isInitialized) {
             browserStore.flushPersist()
         }
@@ -427,7 +523,12 @@ private fun SoodohBrowserRoot(
     onDismissContextMenu: () -> Unit,
     downloadBanner: DownloadBannerUi?,
     onDismissDownloadBanner: () -> Unit,
+    isFullscreen: Boolean = false,
+    onFullscreenEffect: (Boolean) -> Unit = {},
 ) {
+    LaunchedEffect(isFullscreen) {
+        onFullscreenEffect(isFullscreen)
+    }
     val state by store.state.collectAsStateWithLifecycle()
     val colors = Soodoh.colors
     val context = LocalContext.current
@@ -503,7 +604,8 @@ private fun SoodohBrowserRoot(
         )
     }
 
-    val shouldInterceptBack = state.isSearchOpen ||
+    val shouldInterceptBack = isFullscreen ||
+        state.isSearchOpen ||
         showMoreSheet ||
         showAboutScreen ||
         showFilterListsScreen ||
@@ -521,6 +623,7 @@ private fun SoodohBrowserRoot(
 
     BackHandler(enabled = shouldInterceptBack) {
         when {
+            isFullscreen -> pool.exitFullscreen(activeTab.id)
             pendingSslError != null -> onSslDecision(false)
             pendingJsDialog != null -> onJsDialogDecision(false, "")
             pendingPermission != null -> onPermissionDecision(false)
@@ -553,7 +656,7 @@ private fun SoodohBrowserRoot(
             .fillMaxSize()
             .background(colors.bgSubtle),
     ) {
-        val isTabletOrDesktop = maxWidth >= 768.dp
+        val isTabletOrDesktop = maxWidth >= 768.dp && !isFullscreen
 
         Row(modifier = Modifier.fillMaxSize()) {
             if (isTabletOrDesktop) {
@@ -578,43 +681,49 @@ private fun SoodohBrowserRoot(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxSize()
-                    .background(barBg),
+                    .background(if (isFullscreen) Color.Black else barBg),
             ) {
                 Column(modifier = Modifier.fillMaxSize()) {
-                    TopTabBar(
-                        tabs = state.tabs,
-                        activeTabId = state.activeTabId,
-                        tabBarStyle = state.settings.tabBarStyle,
-                        barBackground = barBg,
-                        activeTabLoading = activeTab.isLoading,
-                        activeTabProgress = activeTab.loadProgress,
-                        onSelectTab = { id ->
-                            scrollController.reset()
-                            store.setIslandCollapsed(false)
-                            store.selectTab(id)
-                        },
-                        onCloseTab = { id -> store.closeTab(id) },
-                        onTogglePinTab = { id -> store.togglePinTab(id) },
-                        onDuplicateTab = { id -> store.duplicateTab(id) },
-                        onCloseOtherTabs = { id -> store.closeOtherTabs(id) },
-                        onNewTab = { openNewTabWithSheet(false) },
-                        onNewPrivateTab = { openNewTabWithSheet(true) },
-                    )
-
-                    val viewportShape = remember {
-                        RoundedCornerShape(
-                            topStart = 16.dp,
-                            topEnd = 16.dp,
-                            bottomStart = 0.dp,
-                            bottomEnd = 0.dp,
+                    if (!isFullscreen) {
+                        TopTabBar(
+                            tabs = state.tabs,
+                            activeTabId = state.activeTabId,
+                            tabBarStyle = state.settings.tabBarStyle,
+                            barBackground = barBg,
+                            activeTabLoading = activeTab.isLoading,
+                            activeTabProgress = activeTab.loadProgress,
+                            onSelectTab = { id ->
+                                scrollController.reset()
+                                store.setIslandCollapsed(false)
+                                store.selectTab(id)
+                            },
+                            onCloseTab = { id -> store.closeTab(id) },
+                            onTogglePinTab = { id -> store.togglePinTab(id) },
+                            onDuplicateTab = { id -> store.duplicateTab(id) },
+                            onCloseOtherTabs = { id -> store.closeOtherTabs(id) },
+                            onNewTab = { openNewTabWithSheet(false) },
+                            onNewPrivateTab = { openNewTabWithSheet(true) },
                         )
+                    }
+
+                    val viewportShape = remember(isFullscreen) {
+                        if (isFullscreen) {
+                            androidx.compose.ui.graphics.RectangleShape
+                        } else {
+                            RoundedCornerShape(
+                                topStart = 16.dp,
+                                topEnd = 16.dp,
+                                bottomStart = 0.dp,
+                                bottomEnd = 0.dp,
+                            )
+                        }
                     }
                     Box(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
                             .clip(viewportShape)
-                            .background(colors.bgSubtle),
+                            .background(if (isFullscreen) Color.Black else colors.bgSubtle),
                     ) {
                         if (!activeTab.isNewTab) {
                             BrowserViewport(
@@ -623,14 +732,16 @@ private fun SoodohBrowserRoot(
                                 findQuery = if (state.findState.active) state.findState.query else "",
                                 findStepNonce = findStepNonce,
                                 onRetry = { store.clearTabErrorAndReload(activeTab.id) },
+                                isFullscreen = isFullscreen,
                             )
                         }
 
+                        // Keep SpeedDialHomepage smoothly fading in without frame-0 placement jitter.
                         androidx.compose.animation.AnimatedVisibility(
                             visible = activeTab.isNewTab,
-                            enter = fadeIn(tween(180, easing = SoodohMotion.SheetEasing)) +
-                                scaleIn(SoodohMotion.snappySpring(), initialScale = 0.985f),
-                            exit = fadeOut(tween(130, easing = SoodohMotion.SheetEasing)),
+                            enter = fadeIn(tween(210, easing = SoodohMotion.SheetEasing)) +
+                                scaleIn(tween(230, easing = SoodohMotion.SheetEasing), initialScale = 0.975f),
+                            exit = fadeOut(tween(150, easing = SoodohMotion.SheetEasing)),
                             modifier = Modifier.fillMaxSize(),
                         ) {
                             SpeedDialHomepage(
@@ -659,62 +770,65 @@ private fun SoodohBrowserRoot(
                             )
                         }
 
-                        Spacer(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(30.dp)
-                                .align(Alignment.TopCenter)
-                                .drawWithCache {
-                                    val strokeW = SoodohMetrics.Hairline.toPx()
-                                    val inset = strokeW / 2f
-                                    val r = 16.dp.toPx() - inset
-                                    val path = Path().apply {
-                                        moveTo(inset, size.height)
-                                        lineTo(inset, r + inset)
-                                        arcTo(
-                                            rect = Rect(
-                                                left = inset,
-                                                top = inset,
-                                                right = inset + r * 2f,
-                                                bottom = inset + r * 2f,
-                                            ),
-                                            startAngleDegrees = 180f,
-                                            sweepAngleDegrees = 90f,
-                                            forceMoveTo = false,
+                        if (!isFullscreen) {
+                            Spacer(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(30.dp)
+                                    .align(Alignment.TopCenter)
+                                    .drawWithCache {
+                                        val strokeW = SoodohMetrics.Hairline.toPx()
+                                        val inset = strokeW / 2f
+                                        val r = 16.dp.toPx() - inset
+                                        val path = Path().apply {
+                                            moveTo(inset, size.height)
+                                            lineTo(inset, r + inset)
+                                            arcTo(
+                                                rect = Rect(
+                                                    left = inset,
+                                                    top = inset,
+                                                    right = inset + r * 2f,
+                                                    bottom = inset + r * 2f,
+                                                ),
+                                                startAngleDegrees = 180f,
+                                                sweepAngleDegrees = 90f,
+                                                forceMoveTo = false,
+                                            )
+                                            lineTo(size.width - inset - r, inset)
+                                            arcTo(
+                                                rect = Rect(
+                                                    left = size.width - inset - r * 2f,
+                                                    top = inset,
+                                                    right = size.width - inset,
+                                                    bottom = inset + r * 2f,
+                                                ),
+                                                startAngleDegrees = 270f,
+                                                sweepAngleDegrees = 90f,
+                                                forceMoveTo = false,
+                                            )
+                                            lineTo(size.width - inset, size.height)
+                                        }
+                                        val stroke = Stroke(width = strokeW, cap = StrokeCap.Round)
+                                        val archBrush = Brush.verticalGradient(
+                                            0f to topArchBorderColor,
+                                            0.55f to topArchBorderColor.copy(alpha = 0.72f),
+                                            1f to Color.Transparent,
                                         )
-                                        lineTo(size.width - inset - r, inset)
-                                        arcTo(
-                                            rect = Rect(
-                                                left = size.width - inset - r * 2f,
-                                                top = inset,
-                                                right = size.width - inset,
-                                                bottom = inset + r * 2f,
-                                            ),
-                                            startAngleDegrees = 270f,
-                                            sweepAngleDegrees = 90f,
-                                            forceMoveTo = false,
-                                        )
-                                        lineTo(size.width - inset, size.height)
-                                    }
-                                    val stroke = Stroke(width = strokeW, cap = StrokeCap.Round)
-                                    val archBrush = Brush.verticalGradient(
-                                        0f to topArchBorderColor,
-                                        0.55f to topArchBorderColor.copy(alpha = 0.72f),
-                                        1f to Color.Transparent,
-                                    )
-                                    onDrawBehind {
-                                        drawPath(
-                                            path = path,
-                                            brush = archBrush,
-                                            style = stroke,
-                                        )
-                                    }
-                                },
-                        )
+                                        onDrawBehind {
+                                            drawPath(
+                                                path = path,
+                                                brush = archBrush,
+                                                style = stroke,
+                                            )
+                                        }
+                                    },
+                            )
+                        }
                     }
                 }
 
-                val overlayHidesBottomBar = state.isSwitcherOpen ||
+                val overlayHidesBottomBar = isFullscreen ||
+                    state.isSwitcherOpen ||
                     state.findState.active ||
                     state.isSearchOpen ||
                     state.activePanel != OverlayPanel.NONE ||
@@ -810,8 +924,14 @@ private fun SoodohBrowserRoot(
                     VerticalTabSwitcher(
                         tabs = state.tabs,
                         activeTabId = state.activeTabId,
+                        archivedCount = state.archivedTabs.size,
                         onSelectTab = { store.selectTab(it) },
                         onCloseTab = { store.closeTab(it) },
+                        onTogglePinTab = { store.togglePinTab(it) },
+                        onOpenArchive = {
+                            store.closeSwitcher()
+                            store.openPanel(OverlayPanel.ARCHIVE)
+                        },
                         onNewTab = { openNewTabWithSheet(false) },
                         onNewPrivateTab = { openNewTabWithSheet(true) },
                         onCloseAll = { store.closeAllTabs() },
@@ -873,163 +993,237 @@ private fun SoodohBrowserRoot(
             onDismiss = { store.closeSearch() },
         )
 
+        val managedDownloads by SoodohDownloadManager.downloads.collectAsStateWithLifecycle()
+        val totalDownloadsCount = managedDownloads.size + state.downloads.size
+        val activeDownloadsCount = managedDownloads.count { it.isActive }
+
         SoodohBottomSheet(
             visible = showMoreSheet,
             onDismiss = { showMoreSheet = false },
-            title = if (activeTab.isNewTab) "Speed dial · ${activeFolder.name}" else activeTab.domain.ifBlank { "Menu" },
+            scrollable = true,
+            title = if (activeTab.isNewTab) "Menu" else activeTab.domain.ifBlank { "Menu" },
         ) {
-            if (!activeTab.isNewTab) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TactileIconButton(
-                        icon = PixelIcons.ArrowLeft,
-                        contentDescription = "Back",
-                        enabled = activeTab.canGoBack,
-                        variant = TactileButtonVariant.Soft,
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 2.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (activeTab.isNewTab) {
+                    // Home quick action tile row
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        MenuQuickTile(
+                            icon = PixelIcons.Plus,
+                            label = "New tab",
+                            onClick = {
+                                showMoreSheet = false
+                                openNewTabWithSheet(false)
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        MenuQuickTile(
+                            icon = PixelIcons.Shield,
+                            label = "Private",
+                            onClick = {
+                                showMoreSheet = false
+                                openNewTabWithSheet(true)
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        MenuQuickTile(
+                            icon = PixelIcons.FolderPlus,
+                            label = "Shortcut",
+                            onClick = {
+                                showMoreSheet = false
+                                store.openPanel(OverlayPanel.ADD_PIN)
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                } else {
+                    // Website quick navigation strip inside a crisp tonal card
+                    val navCardShape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(navCardShape)
+                            .background(colors.bgCard)
+                            .border(SoodohMetrics.HairlineThin, colors.borderDefault, navCardShape)
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TactileIconButton(
+                            icon = PixelIcons.ArrowLeft,
+                            contentDescription = "Back",
+                            enabled = activeTab.canGoBack,
+                            variant = TactileButtonVariant.Ghost,
+                            onClick = {
+                                pool.goBack(activeTab.id)
+                                showMoreSheet = false
+                            },
+                        )
+                        TactileIconButton(
+                            icon = PixelIcons.ArrowRight,
+                            contentDescription = "Forward",
+                            enabled = activeTab.canGoForward,
+                            variant = TactileButtonVariant.Ghost,
+                            onClick = {
+                                pool.goForward(activeTab.id)
+                                showMoreSheet = false
+                            },
+                        )
+                        TactileIconButton(
+                            icon = PixelIcons.Reload,
+                            contentDescription = "Reload",
+                            variant = TactileButtonVariant.Ghost,
+                            onClick = {
+                                store.reloadActiveTab()
+                                showMoreSheet = false
+                            },
+                        )
+                        TactileIconButton(
+                            icon = if (isBookmarked) PixelIcons.BookmarkFilled else PixelIcons.Bookmark,
+                            contentDescription = if (isBookmarked) "Remove bookmark" else "Bookmark page",
+                            variant = TactileButtonVariant.Ghost,
+                            onClick = {
+                                store.toggleBookmarkActive()
+                                showMoreSheet = false
+                            },
+                        )
+                        TactileIconButton(
+                            icon = PixelIcons.Share,
+                            contentDescription = "Share",
+                            variant = TactileButtonVariant.Ghost,
+                            onClick = {
+                                showMoreSheet = false
+                                val out = if (state.settings.stripTrackingLinks) stripTrackingParams(activeTab.url) else activeTab.url
+                                shareUrl(context, activeTab.title, out)
+                            },
+                        )
+                    }
+
+                    // Website page controls
+                    MenuSectionCard {
+                        SoodohSheetRow(
+                            icon = PixelIcons.Plus,
+                            label = "New tab",
+                            onClick = {
+                                showMoreSheet = false
+                                openNewTabWithSheet(false)
+                            },
+                        )
+                        MenuRowDivider()
+                        SoodohSheetRow(
+                            icon = PixelIcons.Shield,
+                            label = "New private tab",
+                            onClick = {
+                                showMoreSheet = false
+                                openNewTabWithSheet(true)
+                            },
+                        )
+                        MenuRowDivider()
+                        SoodohSheetRow(
+                            icon = PixelIcons.Search,
+                            label = "Find in page",
+                            onClick = {
+                                showMoreSheet = false
+                                store.openFindInPage()
+                            },
+                        )
+                        MenuRowDivider()
+                        SoodohSheetRow(
+                            icon = PixelIcons.Monitor,
+                            label = if (activeTab.isDesktopMode) "Mobile site" else "Desktop site",
+                            onClick = {
+                                showMoreSheet = false
+                                store.toggleDesktopMode()
+                            },
+                        )
+                    }
+                }
+
+                // Library group
+                MenuSectionCard {
+                    SoodohSheetRow(
+                        icon = PixelIcons.Tabs,
+                        label = "All tabs",
+                        trailingText = "${state.tabs.size}",
                         onClick = {
-                            pool.goBack(activeTab.id)
                             showMoreSheet = false
+                            store.openSwitcher()
                         },
                     )
-                    TactileIconButton(
-                        icon = PixelIcons.ArrowRight,
-                        contentDescription = "Forward",
-                        enabled = activeTab.canGoForward,
-                        variant = TactileButtonVariant.Soft,
+                    MenuRowDivider()
+                    SoodohSheetRow(
+                        icon = PixelIcons.Bookmark,
+                        label = "Bookmarks",
+                        trailingText = if (state.bookmarks.isNotEmpty()) "${state.bookmarks.size}" else null,
                         onClick = {
-                            pool.goForward(activeTab.id)
                             showMoreSheet = false
+                            store.openPanel(OverlayPanel.BOOKMARKS)
                         },
                     )
-                    TactileIconButton(
-                        icon = PixelIcons.Reload,
-                        contentDescription = "Reload",
-                        variant = TactileButtonVariant.Soft,
+                    MenuRowDivider()
+                    SoodohSheetRow(
+                        icon = PixelIcons.History,
+                        label = "History",
+                        trailingText = if (state.history.isNotEmpty()) "${state.history.size}" else null,
                         onClick = {
-                            store.reloadActiveTab()
                             showMoreSheet = false
+                            store.openPanel(OverlayPanel.HISTORY)
                         },
                     )
-                    TactileIconButton(
-                        icon = if (isBookmarked) PixelIcons.BookmarkFilled else PixelIcons.Bookmark,
-                        contentDescription = if (isBookmarked) "Remove bookmark" else "Bookmark page",
-                        variant = TactileButtonVariant.Soft,
+                    MenuRowDivider()
+                    SoodohSheetRow(
+                        icon = PixelIcons.Download,
+                        label = "Downloads",
+                        trailingText = when {
+                            activeDownloadsCount > 0 -> "$activeDownloadsCount active"
+                            totalDownloadsCount > 0 -> "$totalDownloadsCount"
+                            else -> null
+                        },
                         onClick = {
-                            store.toggleBookmarkActive()
                             showMoreSheet = false
+                            store.openPanel(OverlayPanel.DOWNLOADS)
                         },
                     )
-                    TactileIconButton(
-                        icon = PixelIcons.Share,
-                        contentDescription = "Share",
-                        variant = TactileButtonVariant.Soft,
+                    MenuRowDivider()
+                    SoodohSheetRow(
+                        icon = PixelIcons.Folder,
+                        label = "Speeddials",
+                        trailingText = "${state.speedDialFolders.size}",
                         onClick = {
                             showMoreSheet = false
-                            val out = if (state.settings.stripTrackingLinks) stripTrackingParams(activeTab.url) else activeTab.url
-                            shareUrl(context, activeTab.title, out)
+                            store.openPanel(OverlayPanel.MANAGE_FOLDERS)
                         },
                     )
                 }
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 6.dp, horizontal = 8.dp)
-                        .height(SoodohMetrics.HairlineThin)
-                        .background(colors.borderDefault),
-                )
-            }
 
-            SoodohSheetRow(
-                icon = PixelIcons.Plus,
-                label = "New tab",
-                onClick = {
-                    showMoreSheet = false
-                    openNewTabWithSheet(false)
-                },
-            )
-            SoodohSheetRow(
-                icon = PixelIcons.Shield,
-                label = "New private tab",
-                onClick = {
-                    showMoreSheet = false
-                    openNewTabWithSheet(true)
-                },
-            )
-            SoodohSheetRow(
-                icon = PixelIcons.Tabs,
-                label = "All tabs",
-                trailingText = "${state.tabs.size}",
-                onClick = {
-                    showMoreSheet = false
-                    store.openSwitcher()
-                },
-            )
-            if (!activeTab.isNewTab) {
-                SoodohSheetRow(
-                    icon = PixelIcons.Search,
-                    label = "Find in page",
-                    onClick = {
-                        showMoreSheet = false
-                        store.openFindInPage()
-                    },
-                )
-                SoodohSheetRow(
-                    icon = PixelIcons.Monitor,
-                    label = if (activeTab.isDesktopMode) "Mobile site" else "Desktop site",
-                    onClick = {
-                        showMoreSheet = false
-                        store.toggleDesktopMode()
-                    },
-                )
+                // Appearance & Settings group
+                MenuSectionCard {
+                    SoodohSheetRow(
+                        icon = if (isDarkTheme) PixelIcons.Sun else PixelIcons.Moon,
+                        label = if (isDarkTheme) "Light theme" else "Dark theme",
+                        onClick = {
+                            showMoreSheet = false
+                            toggleTheme()
+                        },
+                    )
+                    MenuRowDivider()
+                    SoodohSheetRow(
+                        icon = PixelIcons.Settings,
+                        label = "Settings",
+                        onClick = {
+                            showMoreSheet = false
+                            showSettingsDialog = true
+                        },
+                    )
+                }
             }
-            SoodohSheetRow(
-                icon = PixelIcons.Bookmark,
-                label = "Bookmarks",
-                trailingText = "${state.bookmarks.size}",
-                onClick = {
-                    showMoreSheet = false
-                    store.openPanel(OverlayPanel.BOOKMARKS)
-                },
-            )
-            SoodohSheetRow(
-                icon = PixelIcons.History,
-                label = "History",
-                trailingText = "${state.history.size}",
-                onClick = {
-                    showMoreSheet = false
-                    store.openPanel(OverlayPanel.HISTORY)
-                },
-            )
-            SoodohSheetRow(
-                icon = PixelIcons.Download,
-                label = "Downloads",
-                trailingText = if (state.downloads.isNotEmpty()) "${state.downloads.size}" else null,
-                onClick = {
-                    showMoreSheet = false
-                    store.openPanel(OverlayPanel.DOWNLOADS)
-                },
-            )
-            SoodohSheetRow(
-                icon = if (isDarkTheme) PixelIcons.Sun else PixelIcons.Moon,
-                label = if (isDarkTheme) "Light theme" else "Dark theme",
-                onClick = {
-                    showMoreSheet = false
-                    toggleTheme()
-                },
-            )
-            SoodohSheetRow(
-                icon = PixelIcons.Settings,
-                label = "Settings",
-                onClick = {
-                    showMoreSheet = false
-                    showSettingsDialog = true
-                },
-            )
         }
 
         SettingsDialog(
@@ -1077,18 +1271,28 @@ private fun SoodohBrowserRoot(
         UtilityPanelsHost(
             panel = state.activePanel,
             bookmarks = state.bookmarks,
+            bookmarkFolders = state.bookmarkFolders,
             history = state.history,
             downloads = state.downloads,
             archivedTabs = state.archivedTabs,
             editingPin = state.editingPin,
+            speedDialFolders = state.speedDialFolders,
+            activeFolderIndex = state.activeFolderIndex,
             activeFolderId = activeFolder.id,
             activeFolderName = activeFolder.name,
+            currentPageTitle = if (activeTab.isNewTab) "" else activeTab.title,
+            currentPageUrl = if (activeTab.isNewTab) "" else activeTab.url,
             onDismiss = { store.closePanel() },
             onOpenUrl = { url, title -> store.navigateActiveTab(url, title) },
-            onAddBookmark = { title, url -> store.addBookmark(title, url) },
+            onAddBookmark = { title, url, folderId -> store.addBookmark(title, url, folderId) },
+            onUpdateBookmark = { id, title, url, folderId -> store.updateBookmark(id, title, url, folderId) },
             onRemoveBookmark = { store.removeBookmark(it) },
+            onAddBookmarkFolder = { store.addBookmarkFolder(it) },
+            onRenameBookmarkFolder = { id, name -> store.renameBookmarkFolder(id, name) },
+            onDeleteBookmarkFolder = { store.deleteBookmarkFolder(it) },
+            onMoveBookmarkFolder = { from, to -> store.moveBookmarkFolder(from, to) },
             onDeleteHistory = { store.deleteHistory(it) },
-            onClearHistory = { store.clearHistory() },
+            onClearHistory = { durationMs -> store.clearHistorySince(durationMs) },
             onDeleteDownload = { store.deleteDownload(it) },
             onClearDownloads = { store.clearDownloads() },
             onRestoreArchived = { store.restoreArchived(it) },
@@ -1098,6 +1302,14 @@ private fun SoodohBrowserRoot(
                 store.updateSiteInFolder(folderId, pinId, name, url, color)
             },
             onRemovePin = { folderId, pinId -> store.removeSiteFromFolder(folderId, pinId) },
+            onMovePinToFolder = { fromId, pinId, toId -> store.moveSiteToFolder(fromId, pinId, toId) },
+            onAddFolder = { store.addSpeedDialFolder(it) },
+            onRenameFolder = { id, name -> store.renameSpeedDialFolder(id, name) },
+            onDeleteFolder = { store.deleteSpeedDialFolder(it) },
+            onMoveFolder = { from, to -> store.moveSpeedDialFolder(from, to) },
+            onSelectFolderIndex = { store.setActiveFolderIndex(it) },
+            onOpenAddPin = { store.openPanel(OverlayPanel.ADD_PIN) },
+            onOpenEditPin = { pinId -> store.openEditPin(pinId) },
         )
 
         FloatingLinkPeek(
@@ -1146,6 +1358,73 @@ private fun SoodohBrowserRoot(
     }
 }
 
+@Composable
+private fun MenuQuickTile(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Soodoh.colors
+    val shape = remember { RoundedCornerShape(14.dp) }
+    val interaction = remember { MutableInteractionSource() }
+    Column(
+        modifier = modifier
+            .soodohPress(interaction, targetScale = 0.95f)
+            .clip(shape)
+            .background(colors.bgCard)
+            .border(SoodohMetrics.HairlineThin, colors.borderDefault, shape)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(vertical = 12.dp, horizontal = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        SoodohIcon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = colors.textDefault,
+            modifier = Modifier.size(18.dp),
+        )
+        BasicText(
+            text = label,
+            style = SoodohType.Caption.copy(
+                color = colors.textSubtle,
+                fontWeight = FontWeight.Medium,
+            ),
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun MenuSectionCard(
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val colors = Soodoh.colors
+    val shape = remember { RoundedCornerShape(14.dp) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(colors.bgCard)
+            .border(SoodohMetrics.HairlineThin, colors.borderDefault, shape)
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+        content = content,
+    )
+}
+
+@Composable
+private fun MenuRowDivider() {
+    val colors = Soodoh.colors
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 44.dp, end = 12.dp)
+            .height(SoodohMetrics.HairlineThin)
+            .background(colors.borderDefault.copy(alpha = 0.65f)),
+    )
+}
+
 private fun readClipboardText(context: Context): String? {
     return runCatching {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -1166,11 +1445,11 @@ private fun shareUrl(context: Context, title: String, url: String) {
         type = "text/plain"
         putExtra(Intent.EXTRA_SUBJECT, title)
         putExtra(Intent.EXTRA_TEXT, url)
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
     runCatching {
-        val chooser = Intent.createChooser(intent, "Share link").apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val chooser = Intent.createChooser(intent, "Share link")
+        if (context !is android.app.Activity) {
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(chooser)
     }

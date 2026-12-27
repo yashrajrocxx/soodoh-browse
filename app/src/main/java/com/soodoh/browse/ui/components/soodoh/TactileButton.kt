@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -74,6 +75,7 @@ fun TactileButton(
     variant: TactileButtonVariant = TactileButtonVariant.Soft,
     size: TactileButtonSize = TactileButtonSize.Default,
     enabled: Boolean = true,
+    fillWidth: Boolean = false,
     shape: Shape = RoundedCornerShape(SoodohRadii.Button),
     contentDescription: String? = null,
     horizontalPadding: Dp = when (size) {
@@ -161,7 +163,7 @@ fun TactileButton(
     ) {
         Box(
             modifier = Modifier
-                .defaultMinSize(minWidth = visualMinWidth)
+                .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.defaultMinSize(minWidth = visualMinWidth))
                 .height(visualHeight)
                 .soodohPress(interactionSource = interaction)
                 .alpha(if (enabled) 1f else 0.42f)
@@ -190,6 +192,7 @@ fun TactileLabelButton(
     variant: TactileButtonVariant = TactileButtonVariant.Soft,
     size: TactileButtonSize = TactileButtonSize.Default,
     enabled: Boolean = true,
+    fillWidth: Boolean = false,
 ) {
     TactileButton(
         onClick = onClick,
@@ -197,6 +200,7 @@ fun TactileLabelButton(
         variant = variant,
         size = size,
         enabled = enabled,
+        fillWidth = fillWidth,
     ) { fg ->
         Row(
             verticalAlignment = Alignment.CenterVertically,

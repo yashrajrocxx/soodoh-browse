@@ -33,6 +33,8 @@ import org.chromium.content_public.browser.GestureListenerManager
 import org.chromium.content_public.browser.GestureStateListener
 import org.chromium.content_public.browser.RenderCoordinates
 import org.chromium.content_public.browser.WebContents
+import org.chromium.ui.OverscrollAction
+import org.chromium.ui.OverscrollRefreshHandler
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -96,13 +98,21 @@ class SoodohTabSession(
     private var lastFindText: String = ""
     private var lastThemeExtractionUrl: String = ""
     private var lastCosmeticUrl: String = ""
+    private var lastPopupUrl: String = ""
+    private var lastPopupAtMs: Long = 0L
+    private var adoptedPopup: Boolean = false
     private val pendingThemeRunnables = mutableListOf<Runnable>()
     private var attachedGestureManager: GestureListenerManager? = null
     private var attachedGestureListener: GestureStateListener? = null
     private var attachedWebContents: WebContents? = null
+    private var attachedOverscrollWc: WebContents? = null
     private var rootScrollActive: Boolean = false
     @Volatile
     internal var compositorMovedThisGesture: Boolean = false
+    @Volatile
+    internal var onNativePullStarted: (() -> Unit)? = null
+    @Volatile
+    internal var onNativePullReset: (() -> Unit)? = null
 
     /** Tracks staged temp download paths that must be moved into MediaStore.Downloads on completion. */
     private val stagedDownloads = ConcurrentHashMap<String, String>()
@@ -171,6 +181,7 @@ class SoodohTabSession(
         b.setResourceInterceptor(SoodohEngine.resourceInterceptor)
         b.setDarkMode(darkMode)
         b.setJavaScriptEnabled(true)
+        // Keep Chromium's native C++ overscroll pipeline enabled, then bind our calibrated handler below.
         b.setPullToRefreshEnabled(cfg.pullToRefreshEnabled)
         b.setPinchToZoomEnabled(cfg.pinchToZoomEnabled)
         b.setMediaPlaybackRequiresUserGesture(cfg.mediaPlaybackRequiresUserGesture)
@@ -215,6 +226,50 @@ class SoodohTabSession(
 
         return b
     }
+
+    /**
+     * Attaches an engine-created popup [CefriumBrowser] directly to this session so
+     * `window.opener`, sign-in flows, and server redirects continue uninterrupted
+     * without spawning a duplicate navigation on the opener tab.
+     */
+    internal fun adoptPopupBrowser(popup: CefriumBrowser, initialUrl: String, activity: Activity?) {
+        attachedActivity = activity?.let { WeakReference(it) }
+        browser = popup
+        adoptedPopup = true
+        SoodohEngine.markActive(this)
+
+        val cfg = SoodohEngine.config
+        val darkMode = if (activity != null) SoodohPreferences.effectiveDarkMode(activity) else false
+        runCatching {
+            popup.setBackgroundColor(if (darkMode) cfg.darkSurfaceColor else cfg.lightSurfaceColor)
+            popup.setAdBlockEnabled(SoodohPreferences.adBlockEnabled.value && !RustAdBlockNative.isLibraryLoaded)
+            popup.setResourceInterceptor(SoodohEngine.resourceInterceptor)
+            popup.setDarkMode(darkMode)
+            popup.setJavaScriptEnabled(true)
+            popup.setPullToRefreshEnabled(cfg.pullToRefreshEnabled)
+            popup.setPinchToZoomEnabled(cfg.pinchToZoomEnabled)
+            popup.setMediaPlaybackRequiresUserGesture(cfg.mediaPlaybackRequiresUserGesture)
+            popup.setMediaSessionEnabled(true)
+            popup.setBackgroundMediaAllowed(true)
+        }
+        wireClients(popup)
+        ensureScrollObserver(popup)
+        _state.update {
+            it.copy(
+                url = initialUrl.ifBlank { runCatching { popup.url }.getOrDefault("") },
+                isLoading = true,
+                progress = 12,
+                isHibernated = false,
+                lastError = null,
+                lastErrorCode = 0,
+                lastErrorUrl = null,
+            )
+        }
+    }
+
+    internal fun wasAdoptedPopup(): Boolean = adoptedPopup
+
+    internal fun attachedActivityOrNull(): Activity? = attachedActivity?.get()
 
     private fun handleExternalIntent(browser: CefriumBrowser, url: String): Boolean {
         val scheme = Uri.parse(url).scheme?.lowercase() ?: return false
@@ -486,6 +541,9 @@ class SoodohTabSession(
 
                 override fun onFullscreenChanged(browser: CefriumBrowser, fullscreen: Boolean) {
                     _state.update { it.copy(isFullscreen = fullscreen) }
+                    runOnMain {
+                        activeDelegate()?.onFullscreenChanged(this@SoodohTabSession, fullscreen)
+                    }
                 }
 
                 override fun onFindResult(browser: CefriumBrowser, activeMatch: Int, matches: Int) {
@@ -566,14 +624,39 @@ class SoodohTabSession(
                     targetUrl: String,
                     userGesture: Boolean,
                 ): Boolean {
-                    // Always close the engine-created popup browser since Soodoh manages tabs explicitly.
+                    val normalizedTarget = normalizePopupUrl(targetUrl)
+                    val currentUrl = normalizePopupUrl(runCatching { browser.url }.getOrDefault(_state.value.url))
+                    val now = SystemClock.elapsedRealtime()
+
+                    // Guard against duplicate popup/redirect fires for the exact same page URL.
+                    if (normalizedTarget.isNotEmpty() &&
+                        (normalizedTarget == currentUrl ||
+                            (normalizedTarget == lastPopupUrl && now - lastPopupAtMs < 650L))
+                    ) {
+                        runCatching { popupBrowser.close() }
+                        return true
+                    }
+
+                    lastPopupUrl = normalizedTarget
+                    lastPopupAtMs = now
+
+                    val delegateRef = activeDelegate()
+                    // Prefer adopting the real popup browser so window.opener and redirect chains work cleanly.
+                    if (delegateRef != null && delegateRef.onCreateWindowPopup(this@SoodohTabSession, popupBrowser, targetUrl, userGesture)) {
+                        return true
+                    }
+
                     runCatching { popupBrowser.close() }
                     if (targetUrl.isBlank()) return true
-                    val handled = activeDelegate()?.onCreateWindow(this@SoodohTabSession, targetUrl, userGesture) == true
+                    val handled = delegateRef?.onCreateWindow(this@SoodohTabSession, targetUrl, userGesture) == true
                     if (!handled) {
-                        runOnMain { b.loadUrl(targetUrl) }
+                        runOnMain { browser.loadUrl(targetUrl) }
                     }
                     return true
+                }
+
+                override fun onCloseWindow(browser: CefriumBrowser, popupBrowser: CefriumBrowser) {
+                    activeDelegate()?.onCloseWindow(this@SoodohTabSession)
                 }
             },
         )
@@ -590,6 +673,43 @@ class SoodohTabSession(
                         item.suggestedName?.takeIf { it.isNotBlank() }
                             ?: "download_${System.currentTimeMillis()}",
                     )
+                    val rawUrl = item.url.orEmpty()
+                    val isHttp = rawUrl.startsWith("http://") || rawUrl.startsWith("https://")
+                    if (isHttp && act != null) {
+                        val appCtx = act.applicationContext
+                        val referer = runCatching { browser.url }.getOrDefault("")
+                        val totalHint = item.totalBytes
+                        val mimeHint = item.mimeType
+                        SoodohDownloadManager.init(appCtx)
+                        callback.cancel()
+                        val profile = SoodohEngine.profileFor(isPrivate)
+                        val cookieStarted = runCatching {
+                            profile.cookieManager.getCookies(rawUrl) { cookies ->
+                                val cookieHeader = cookies.orEmpty().joinToString("; ") { "${it.name}=${it.value}" }
+                                SoodohDownloadManager.enqueue(
+                                    url = rawUrl,
+                                    suggestedName = safeName,
+                                    mimeType = mimeHint,
+                                    totalBytesHint = totalHint,
+                                    referer = referer,
+                                    userAgent = if (_state.value.desktopMode) DESKTOP_USER_AGENT else "",
+                                    cookieHeader = cookieHeader,
+                                )
+                            }
+                            true
+                        }.getOrDefault(false)
+                        if (!cookieStarted) {
+                            SoodohDownloadManager.enqueue(
+                                url = rawUrl,
+                                suggestedName = safeName,
+                                mimeType = mimeHint,
+                                totalBytesHint = totalHint,
+                                referer = referer,
+                                userAgent = if (_state.value.desktopMode) DESKTOP_USER_AGENT else "",
+                            )
+                        }
+                        return
+                    }
 
                     val publicDownloads =
                         Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
@@ -752,6 +872,9 @@ class SoodohTabSession(
             stagedFile.delete()
         }.getOrNull()
     }
+
+    private fun normalizePopupUrl(raw: String): String =
+        raw.trim().substringBefore('#').trimEnd('/').lowercase()
 
     private fun sanitizeFileName(raw: String): String =
         raw.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifEmpty { "download_${System.currentTimeMillis()}" }
@@ -997,6 +1120,57 @@ class SoodohTabSession(
             attachedWebContents = wc
             attachedGestureManager = manager
             attachedGestureListener = listener
+            ensureOverscrollRefreshHandler(wc)
+        }
+    }
+
+    /**
+     * Hooks Chromium's native C++ overscroll_refresh start signal so pull-to-refresh only
+     * activates at the true top boundary (works mid-load and respects CSS overscroll-behavior),
+     * while SoodohEngineView tracks the real finger pull distance, hold, cancel, and release.
+     */
+    private fun ensureOverscrollRefreshHandler(wc: WebContents) {
+        if (wc === attachedOverscrollWc) return
+        if (!SoodohEngine.config.pullToRefreshEnabled) return
+
+        val handler = object : OverscrollRefreshHandler {
+            private var enabled = true
+
+            override fun start(type: Int, initiatingEdge: Int): Boolean {
+                if (!enabled || type != OverscrollAction.PULL_TO_REFRESH) return false
+                if (_state.value.isFullscreen) return false
+                runOnMain {
+                    onNativePullStarted?.invoke()
+                }
+                return true
+            }
+
+            override fun pull(xDelta: Float, yDelta: Float) {
+                // Intentionally driven by SoodohEngineView's real finger MotionEvent stream so
+                // pull-and-hold, slide-back cancel, and deliberate 96.dp threshold never get cut
+                // short by Chromium's premature ~26 DIP native release.
+            }
+
+            override fun release(status: Int) {
+                // Handled by real ACTION_UP in SoodohEngineView.
+            }
+
+            override fun reset() {
+                runOnMain {
+                    onNativePullReset?.invoke()
+                }
+            }
+
+            override fun setEnabled(isEnabled: Boolean) {
+                enabled = isEnabled
+                if (!isEnabled) {
+                    runOnMain { onNativePullReset?.invoke() }
+                }
+            }
+        }
+        runCatching {
+            wc.setOverscrollRefreshHandler(handler)
+            attachedOverscrollWc = wc
         }
     }
 
@@ -1006,6 +1180,7 @@ class SoodohTabSession(
         if (manager != null && listener != null) {
             runCatching { manager.removeListener(listener) }
         }
+        attachedOverscrollWc = null
         attachedGestureManager = null
         attachedGestureListener = null
         attachedWebContents = null
@@ -1019,6 +1194,15 @@ class SoodohTabSession(
             val rc = RenderCoordinates.fromWebContents(wc) ?: return false
             rc.maxVerticalScrollPixInt > 16
         }.getOrDefault(false)
+    }
+
+    /** Current vertical root scroll offset in pixels (0 when at the top edge). */
+    internal fun currentScrollYPx(): Int {
+        val wc = attachedWebContents ?: return 0
+        return runCatching {
+            val rc = RenderCoordinates.fromWebContents(wc) ?: return 0
+            rc.scrollYPixInt.coerceAtLeast(0)
+        }.getOrDefault(0)
     }
 
     internal fun hibernate() {
