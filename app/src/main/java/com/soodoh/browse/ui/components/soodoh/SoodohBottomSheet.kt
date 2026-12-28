@@ -3,6 +3,10 @@ package com.soodoh.browse.ui.components.soodoh
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -65,9 +69,16 @@ fun SoodohBottomSheet(
     val colors = Soodoh.colors
     val scope = rememberCoroutineScope()
     val dragOffsetY = remember { Animatable(0f) }
+    var isDragging by remember { mutableStateOf(false) }
+    var rawDragY by remember { mutableFloatStateOf(0f) }
+    val activeDragY = if (isDragging) rawDragY else dragOffsetY.value
 
     LaunchedEffect(visible) {
-        if (visible) dragOffsetY.snapTo(0f)
+        if (visible) {
+            isDragging = false
+            rawDragY = 0f
+            dragOffsetY.snapTo(0f)
+        }
     }
 
     Box(modifier = modifier.fillMaxSize()) {
@@ -81,10 +92,17 @@ fun SoodohBottomSheet(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(colors.backdropScrim)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onDismiss,
+                    .then(
+                        // Disable scrim touch interception immediately once visible=false so instant reopen never gets swallowed.
+                        if (visible) {
+                            Modifier.clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = onDismiss,
+                            )
+                        } else {
+                            Modifier
+                        },
                     ),
             )
         }
@@ -108,7 +126,7 @@ fun SoodohBottomSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .graphicsLayer { translationY = dragOffsetY.value }
+                    .graphicsLayer { translationY = activeDragY }
                     .shadow(
                         elevation = 16.dp,
                         shape = shape,
@@ -118,20 +136,27 @@ fun SoodohBottomSheet(
                     .clip(shape)
                     .background(colors.bgMenu)
                     .border(SoodohMetrics.Hairline, colors.borderDefault, shape)
-                    .animateContentSize(animationSpec = SoodohMotion.smoothSpring())
                     .navigationBarsPadding()
                     .padding(top = 8.dp, bottom = 14.dp, start = 12.dp, end = 12.dp)
                     .testTag("soodoh_bottom_sheet"),
             ) {
-                // Dedicated drag zone around handle + title so inner scrollable lists never fight dismissal
+                // Direct 1:1 draw-phase vertical drag (no coroutine launch per MOVE event, zero jitter).
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .pointerInput(Unit) {
+                        .pointerInput(visible) {
+                            if (!visible) return@pointerInput
                             detectVerticalDragGestures(
+                                onDragStart = {
+                                    rawDragY = dragOffsetY.value
+                                    isDragging = true
+                                },
                                 onDragEnd = {
+                                    val y = rawDragY
+                                    isDragging = false
                                     scope.launch {
-                                        if (dragOffsetY.value > 110f) {
+                                        dragOffsetY.snapTo(y)
+                                        if (y > 110f) {
                                             onDismiss()
                                             dragOffsetY.snapTo(0f)
                                         } else {
@@ -140,13 +165,17 @@ fun SoodohBottomSheet(
                                     }
                                 },
                                 onDragCancel = {
-                                    scope.launch { dragOffsetY.animateTo(0f, SoodohMotion.snappySpring()) }
+                                    val y = rawDragY
+                                    isDragging = false
+                                    scope.launch {
+                                        dragOffsetY.snapTo(y)
+                                        dragOffsetY.animateTo(0f, SoodohMotion.snappySpring())
+                                    }
                                 },
                                 onVerticalDrag = { change, amt ->
-                                    if (amt > 0f || dragOffsetY.value > 0f) {
+                                    if (amt > 0f || rawDragY > 0f) {
                                         change.consume()
-                                        val next = (dragOffsetY.value + amt).coerceAtLeast(0f)
-                                        scope.launch { dragOffsetY.snapTo(next) }
+                                        rawDragY = (rawDragY + amt).coerceAtLeast(0f)
                                     }
                                 },
                             )

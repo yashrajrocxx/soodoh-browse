@@ -1,15 +1,21 @@
 package com.soodoh.browse
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
@@ -18,11 +24,14 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -43,6 +52,8 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -58,11 +69,14 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -75,8 +89,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.soodoh.browse.engine.BrowserViewport
 import com.soodoh.browse.engine.CefriumTabPool
 import com.soodoh.browse.engine.DownloadEvent
+import com.soodoh.browse.engine.DownloadNotificationHelper
 import com.soodoh.browse.engine.DownloadStatus
+import com.soodoh.browse.engine.ExtensionsManager
 import com.soodoh.browse.engine.FaviconCache
+import com.soodoh.browse.engine.SitePermissionHelper
 import com.soodoh.browse.engine.SoodohDownloadManager
 import com.soodoh.browse.engine.SoodohEngine
 import com.soodoh.browse.engine.SoodohPreferences
@@ -86,8 +103,6 @@ import com.soodoh.browse.state.BrowserStore
 import com.soodoh.browse.state.OverlayPanel
 import com.soodoh.browse.ui.components.BottomBarScrollController
 import com.soodoh.browse.ui.components.ContextMenuSheet
-import com.soodoh.browse.ui.components.DownloadBannerUi
-import com.soodoh.browse.ui.components.DownloadStatusBanner
 import com.soodoh.browse.ui.components.FloatingFindPill
 import com.soodoh.browse.ui.components.FloatingLinkPeek
 import com.soodoh.browse.ui.components.JsDialogModal
@@ -101,6 +116,9 @@ import com.soodoh.browse.ui.components.SslErrorDialog
 import com.soodoh.browse.ui.components.UtilityPanelsHost
 import com.soodoh.browse.ui.components.soodoh.UrlBottomSheet
 import com.soodoh.browse.ui.components.soodoh.AboutScreen
+import com.soodoh.browse.ui.components.soodoh.DownloadFlyIntoBarEffect
+import com.soodoh.browse.ui.components.soodoh.ExtensionPopupSheet
+import com.soodoh.browse.ui.components.soodoh.ExtensionsScreen
 import com.soodoh.browse.ui.components.soodoh.FilterListsScreen
 import com.soodoh.browse.ui.components.soodoh.FloatingBottomBar
 import com.soodoh.browse.ui.components.soodoh.SettingsDialog
@@ -108,6 +126,9 @@ import com.soodoh.browse.ui.components.soodoh.SoodohBottomSheet
 import com.soodoh.browse.ui.components.soodoh.SoodohSheetRow
 import com.soodoh.browse.ui.components.soodoh.SoodohSidebar
 import com.soodoh.browse.ui.components.soodoh.SpeedDialHomepage
+import com.soodoh.browse.ui.components.soodoh.WidgetsSheet
+import com.soodoh.browse.ui.components.soodoh.clearWallpaperPhoto
+import com.soodoh.browse.ui.components.soodoh.importWallpaperPhoto
 import com.soodoh.browse.ui.components.soodoh.TactileButtonSize
 import com.soodoh.browse.ui.components.soodoh.TactileButtonVariant
 import com.soodoh.browse.ui.components.soodoh.TactileIconButton
@@ -136,11 +157,29 @@ class MainActivity : ComponentActivity() {
     private lateinit var scrollController: BottomBarScrollController
 
     private var pendingPermission by mutableStateOf<PendingPermissionUi?>(null)
+    private var pendingOsPermissionRequest: com.cefrium.CefriumPermissionRequest? = null
     private var pendingJsDialog by mutableStateOf<PendingJsDialogUi?>(null)
     private var pendingSslError by mutableStateOf<PendingSslErrorUi?>(null)
     private var pendingContextMenu by mutableStateOf<PendingContextMenuUi?>(null)
-    private var downloadBanner by mutableStateOf<DownloadBannerUi?>(null)
     private var fullscreenTabId by mutableStateOf<String?>(null)
+
+    private val sitePermissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { results ->
+        val req = pendingOsPermissionRequest
+        pendingOsPermissionRequest = null
+        if (req != null) {
+            if (SitePermissionHelper.shouldGrantAfterResult(this, req, results)) {
+                req.grant()
+            } else {
+                req.deny()
+            }
+        }
+    }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -201,16 +240,6 @@ class MainActivity : ComponentActivity() {
                 scrollController.reset()
             }
 
-            LaunchedEffect(downloadBanner) {
-                val current = downloadBanner ?: return@LaunchedEffect
-                if (current.isComplete || current.isError) {
-                    delay(3200L)
-                    if (downloadBanner?.id == current.id && downloadBanner?.statusText == current.statusText) {
-                        downloadBanner = null
-                    }
-                }
-            }
-
             SoodohTheme(preference = state.settings.themePreference) {
                 SoodohBrowserRoot(
                     store = browserStore,
@@ -221,10 +250,28 @@ class MainActivity : ComponentActivity() {
                     desktopSiteDefault = desktopSiteDefault,
                     pendingPermission = pendingPermission,
                     onPermissionDecision = { allow ->
-                        pendingPermission?.request?.let { req ->
-                            if (allow) req.grant() else req.deny()
-                        }
+                        val req = pendingPermission?.request
                         pendingPermission = null
+                        if (req != null) {
+                            if (!allow) {
+                                req.deny()
+                            } else {
+                                val missing = SitePermissionHelper.missingPermissions(this@MainActivity, req)
+                                if (missing.isEmpty()) {
+                                    req.grant()
+                                } else {
+                                    pendingOsPermissionRequest = req
+                                    sitePermissionsLauncher.launch(missing)
+                                }
+                            }
+                        }
+                    },
+                    onEnsureNotificationPermission = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            !DownloadNotificationHelper.hasNotificationPermission(this@MainActivity)
+                        ) {
+                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
                     },
                     pendingJsDialog = pendingJsDialog,
                     onJsDialogDecision = { ok, input ->
@@ -243,8 +290,6 @@ class MainActivity : ComponentActivity() {
                         pendingContextMenu?.menu?.cancel()
                         pendingContextMenu = null
                     },
-                    downloadBanner = downloadBanner,
-                    onDismissDownloadBanner = { downloadBanner = null },
                     isFullscreen = fullscreenTabId != null && fullscreenTabId == state.activeTabId,
                     onFullscreenEffect = { fs -> applyFullscreenWindow(fs) },
                 )
@@ -310,19 +355,20 @@ class MainActivity : ComponentActivity() {
                 isPrivate = isPrivate,
             )
         }
-        tabPool.onAdoptPopupTab = { targetUrl, isPrivate ->
+        tabPool.onAdoptPopupTab = { targetUrl, isPrivate, parentTabId ->
             browserStore.openNewTab(
                 focusSearch = false,
                 url = targetUrl,
                 switchToIt = true,
                 isPrivate = isPrivate,
+                parentTabId = parentTabId,
+                forceWebTab = true,
             )
         }
         tabPool.onClosePopupTab = { tabId ->
             browserStore.closeTab(tabId)
         }
         SoodohDownloadManager.init(applicationContext)
-        attachDownloadBannerListener()
         tabPool.onPermissionRequest = { tabId, request ->
             pendingPermission = PendingPermissionUi(tabId, request)
         }
@@ -337,38 +383,8 @@ class MainActivity : ComponentActivity() {
         tabPool.onSslError = { tabId, error, callback ->
             pendingSslError = PendingSslErrorUi(tabId, error, callback)
         }
-        tabPool.onDownloadEvent = { _, event ->
-            browserStore.applyDownloadEvent(event)
-            downloadBanner = when (event) {
-                is DownloadEvent.Started -> DownloadBannerUi(
-                    id = event.id,
-                    fileName = event.fileName,
-                    statusText = "Downloading…",
-                )
-                is DownloadEvent.Progress -> DownloadBannerUi(
-                    id = event.id,
-                    fileName = event.fileName,
-                    statusText = "Downloading ${event.percentComplete}%",
-                )
-                is DownloadEvent.Completed -> DownloadBannerUi(
-                    id = event.id,
-                    fileName = event.fileName,
-                    statusText = "Saved to Downloads",
-                    isComplete = true,
-                )
-                is DownloadEvent.Canceled -> DownloadBannerUi(
-                    id = event.id,
-                    fileName = event.fileName,
-                    statusText = "Download canceled",
-                    isError = true,
-                )
-                is DownloadEvent.Failed -> DownloadBannerUi(
-                    id = event.id,
-                    fileName = event.fileName,
-                    statusText = event.reason,
-                    isError = true,
-                )
-            }
+        tabPool.onDownloadEvent = { _, _ ->
+            // Native Chromium downloads are owned authoritatively by SoodohDownloadManager.
         }
         tabPool.onFindResult = { _, total, activeOrdinal ->
             browserStore.updateFindResult(total, activeOrdinal)
@@ -385,36 +401,6 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingIntent(intent)
-    }
-
-    private fun attachDownloadBannerListener() {
-        SoodohDownloadManager.onBannerEvent = { dl ->
-            downloadBanner = when (dl.status) {
-                DownloadStatus.CONNECTING -> DownloadBannerUi(
-                    id = dl.id.hashCode(),
-                    fileName = dl.fileName,
-                    statusText = "Connecting...",
-                )
-                DownloadStatus.DOWNLOADING -> DownloadBannerUi(
-                    id = dl.id.hashCode(),
-                    fileName = dl.fileName,
-                    statusText = "${(dl.progress * 100).toInt()}% - ${formatDownloadSpeed(dl.speedBytesPerSec)}",
-                )
-                DownloadStatus.COMPLETED -> DownloadBannerUi(
-                    id = dl.id.hashCode(),
-                    fileName = dl.fileName,
-                    statusText = "Saved to Downloads",
-                    isComplete = true,
-                )
-                DownloadStatus.FAILED -> DownloadBannerUi(
-                    id = dl.id.hashCode(),
-                    fileName = dl.fileName,
-                    statusText = dl.errorMessage.ifBlank { "Download failed" },
-                    isError = true,
-                )
-                else -> downloadBanner
-            }
-        }
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
@@ -445,10 +431,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        attachDownloadBannerListener()
+        SoodohEngine.syncAcceptLanguages(this)
         if (::tabPool.isInitialized && ::browserStore.isInitialized) {
             tabPool.onResume(browserStore.state.value.activeTabId)
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        SoodohEngine.syncAcceptLanguages(this)
     }
 
     override fun onPause() {
@@ -495,6 +486,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         scrollController.cancel()
         pendingPermission?.request?.deny()
+        pendingOsPermissionRequest?.deny()
         pendingJsDialog?.callback?.continueDialog(false, "")
         pendingSslError?.callback?.cancel()
         pendingContextMenu?.menu?.cancel()
@@ -515,14 +507,13 @@ private fun SoodohBrowserRoot(
     desktopSiteDefault: Boolean,
     pendingPermission: PendingPermissionUi?,
     onPermissionDecision: (Boolean) -> Unit,
+    onEnsureNotificationPermission: () -> Unit = {},
     pendingJsDialog: PendingJsDialogUi?,
     onJsDialogDecision: (Boolean, String) -> Unit,
     pendingSslError: PendingSslErrorUi?,
     onSslDecision: (Boolean) -> Unit,
     pendingContextMenu: PendingContextMenuUi?,
     onDismissContextMenu: () -> Unit,
-    downloadBanner: DownloadBannerUi?,
-    onDismissDownloadBanner: () -> Unit,
     isFullscreen: Boolean = false,
     onFullscreenEffect: (Boolean) -> Unit = {},
 ) {
@@ -578,9 +569,37 @@ private fun SoodohBrowserRoot(
 
     var showMoreSheet by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
+    var showWidgetsSheet by remember { mutableStateOf(false) }
+    val wallpaperScope = rememberCoroutineScope()
+    val wallpaperPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) {
+            wallpaperScope.launch {
+                val savedPath = importWallpaperPhoto(context, uri)
+                if (savedPath != null) {
+                    store.setHomepageWallpaperPhoto(savedPath)
+                }
+            }
+        }
+    }
     var showFilterListsScreen by remember { mutableStateOf(false) }
+    var showExtensionsScreen by remember { mutableStateOf(false) }
+    var activeExtPopup by remember { mutableStateOf<Pair<String, String>?>(null) }
     var showAboutScreen by remember { mutableStateOf(false) }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        ExtensionsManager.onOpenExtensionsUi = { showExtensionsScreen = true }
+        onDispose { ExtensionsManager.onOpenExtensionsUi = null }
+    }
     var findStepNonce by remember { mutableIntStateOf(0) }
+    val extensionPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            ExtensionsManager.installFromArchive(context, uri)
+        }
+    }
+    val shieldDisabledHosts by SoodohPreferences.shieldDisabledHosts.collectAsStateWithLifecycle()
 
     val toggleTheme: () -> Unit = {
         store.setThemePreference(if (isDarkTheme) ThemePreference.LIGHT else ThemePreference.DARK)
@@ -607,7 +626,10 @@ private fun SoodohBrowserRoot(
     val shouldInterceptBack = isFullscreen ||
         state.isSearchOpen ||
         showMoreSheet ||
+        showWidgetsSheet ||
         showAboutScreen ||
+        activeExtPopup != null ||
+        showExtensionsScreen ||
         showFilterListsScreen ||
         showSettingsDialog ||
         state.linkPeek != null ||
@@ -628,7 +650,10 @@ private fun SoodohBrowserRoot(
             pendingJsDialog != null -> onJsDialogDecision(false, "")
             pendingPermission != null -> onPermissionDecision(false)
             pendingContextMenu != null -> onDismissContextMenu()
+            showWidgetsSheet -> showWidgetsSheet = false
             showAboutScreen -> showAboutScreen = false
+            activeExtPopup != null -> activeExtPopup = null
+            showExtensionsScreen -> showExtensionsScreen = false
             showFilterListsScreen -> showFilterListsScreen = false
             showSettingsDialog -> showSettingsDialog = false
             showMoreSheet -> showMoreSheet = false
@@ -762,11 +787,21 @@ private fun SoodohBrowserRoot(
                                 },
                                 onEditSite = { id -> store.openEditPin(id) },
                                 onRemoveSite = { folderId, pinId -> store.removeSiteFromFolder(folderId, pinId) },
-                                onReorderSites = { folderId, fromIdx, toIdx ->
-                                    store.reorderSitesInFolder(folderId, fromIdx, toIdx)
+                                onRemoveWidget = { folderId, widgetId -> store.removeWidgetFromFolder(folderId, widgetId) },
+                                onResizeWidget = { folderId, widgetId, newSize ->
+                                    store.resizeWidgetInFolder(folderId, widgetId, newSize)
+                                },
+                                onReorderEntries = { folderId, fromKey, toKey ->
+                                    store.reorderEntriesInFolder(folderId, fromKey, toKey)
                                 },
                                 onAddSiteClick = { store.openPanel(OverlayPanel.ADD_PIN) },
                                 onCancelEdit = { store.startEditingPin(null) },
+                                homepageWallpaper = state.settings.homepageWallpaper,
+                                wallpaperPhotoPath = state.settings.homepageWallpaperPhotoPath,
+                                isDarkTheme = isDarkTheme,
+                                gridLayout = state.settings.speedDialLayout,
+                                gridColumns = state.settings.speedDialColumns,
+                                showTitles = state.settings.showSpeedDialTitles,
                             )
                         }
 
@@ -838,24 +873,45 @@ private fun SoodohBrowserRoot(
                 val density = LocalDensity.current
                 val navBarBottomPx = WindowInsets.navigationBars.getBottom(density).toFloat()
                 val maxBarTravelPx = navBarBottomPx + with(density) { 72.dp.toPx() }
-                val bannerShiftPx = with(density) { 58.dp.toPx() }
+                val managedDl by SoodohDownloadManager.downloads.collectAsStateWithLifecycle()
+                val activeDlList = remember(managedDl) { managedDl.filter { it.isActive } }
+                val downloadActive = activeDlList.isNotEmpty()
+                val downloadProgress = remember(activeDlList) {
+                    if (activeDlList.isEmpty()) 0f
+                    else activeDlList.map { it.progress }.average().toFloat().coerceIn(0f, 1f)
+                }
+                var seenDlIds by remember { mutableStateOf(managedDl.map { it.id }.toSet()) }
+                var downloadFlyNonce by remember { mutableStateOf(0) }
+                var downloadCompleteFlash by remember { mutableStateOf(false) }
+                var prevDlActiveCount by remember { mutableStateOf(activeDlList.size) }
+                LaunchedEffect(managedDl) {
+                    val currentIds = managedDl.map { it.id }.toSet()
+                    if (managedDl.any { it.isActive && it.id !in seenDlIds }) {
+                        downloadFlyNonce++
+                        scrollController.show()
+                        onEnsureNotificationPermission()
+                    }
+                    if (prevDlActiveCount > 0 && activeDlList.isEmpty() && managedDl.firstOrNull()?.status == DownloadStatus.COMPLETED) {
+                        downloadCompleteFlash = true
+                        scrollController.show()
+                    }
+                    prevDlActiveCount = activeDlList.size
+                    seenDlIds = currentIds
+                }
+                LaunchedEffect(downloadCompleteFlash) {
+                    if (downloadCompleteFlash) {
+                        delay(2800L)
+                        downloadCompleteFlash = false
+                    }
+                }
 
-                // Subtle download status banner tracks the bottom bar 1:1 in the draw phase
-                DownloadStatusBanner(
-                    banner = downloadBanner,
-                    onOpenDownloads = {
-                        onDismissDownloadBanner()
-                        store.openPanel(OverlayPanel.DOWNLOADS)
-                    },
-                    onDismiss = onDismissDownloadBanner,
+                // Subtle fly-down indicator animating new downloads straight into the bottom bar
+                DownloadFlyIntoBarEffect(
+                    triggerNonce = downloadFlyNonce,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .windowInsetsPadding(WindowInsets.navigationBars)
-                        .padding(bottom = 72.dp)
-                        .graphicsLayer {
-                            val f = if (activeTab.isNewTab || overlayHidesBottomBar) 0f else scrollController.hideFraction
-                            translationY = f * bannerShiftPx
-                        },
+                        .padding(bottom = 26.dp),
                 )
 
                 // Bottom bar stays mounted for 1:1 compositor finger tracking at 120 FPS (zero recomposition).
@@ -876,6 +932,15 @@ private fun SoodohBrowserRoot(
                         } else {
                             null
                         },
+                        pageIndex = if (activeTab.isNewTab) {
+                            state.activeFolderIndex
+                        } else {
+                            state.tabs.indexOfFirst { it.id == activeTab.id }.coerceAtLeast(0)
+                        },
+                        downloadActive = downloadActive,
+                        downloadProgress = downloadProgress,
+                        downloadCompleteFlash = downloadCompleteFlash,
+                        onDownloadClick = { store.openPanel(OverlayPanel.DOWNLOADS) },
                         isSecure = activeTab.isSecure,
                         isPrivate = activeTab.isPrivate,
                         isMinimized = false,
@@ -994,14 +1059,22 @@ private fun SoodohBrowserRoot(
         )
 
         val managedDownloads by SoodohDownloadManager.downloads.collectAsStateWithLifecycle()
-        val totalDownloadsCount = managedDownloads.size + state.downloads.size
+        val pinnedExtensions by ExtensionsManager.extensions.collectAsStateWithLifecycle()
+        val totalDownloadsCount = remember(managedDownloads, state.downloads) {
+            val managedUrls = managedDownloads.map { it.url.trimEnd('/') }.toSet()
+            val managedNames = managedDownloads.map { it.fileName.lowercase() }.toSet()
+            managedDownloads.size + state.downloads.count { d ->
+                (d.url.isBlank() || d.url.trimEnd('/') !in managedUrls) &&
+                    d.fileName.lowercase() !in managedNames
+            }
+        }
         val activeDownloadsCount = managedDownloads.count { it.isActive }
 
         SoodohBottomSheet(
             visible = showMoreSheet,
             onDismiss = { showMoreSheet = false },
             scrollable = true,
-            title = if (activeTab.isNewTab) "Menu" else activeTab.domain.ifBlank { "Menu" },
+            title = null,
         ) {
             Column(
                 modifier = Modifier
@@ -1009,6 +1082,90 @@ private fun SoodohBrowserRoot(
                     .padding(horizontal = 2.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                val visiblePinned = remember(pinnedExtensions) {
+                    pinnedExtensions.filter { it.pinned && it.enabled && (it.popupUrl != null || it.optionsUrl != null) }
+                }
+                if (visiblePinned.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        visiblePinned.forEach { ext ->
+                            val bmp = remember(ext.iconPath) { ExtensionsManager.loadIconBitmap(ext.iconPath) }
+                            val pillShape = remember { RoundedCornerShape(12.dp) }
+                            Row(
+                                modifier = Modifier
+                                    .clip(pillShape)
+                                    .background(colors.bgCard)
+                                    .border(SoodohMetrics.HairlineThin, colors.borderDefault, pillShape)
+                                    .clickable {
+                                        showMoreSheet = false
+                                        val popup = ext.popupUrl
+                                        if (popup != null) {
+                                            activeExtPopup = ext.name to popup
+                                        } else if (ext.optionsUrl != null) {
+                                            store.openNewTab(focusSearch = false, url = ext.optionsUrl, switchToIt = true)
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            ) {
+                                Box {
+                                    if (bmp != null) {
+                                        Image(
+                                            bitmap = bmp.asImageBitmap(),
+                                            contentDescription = ext.name,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .size(20.dp)
+                                                .clip(RoundedCornerShape(4.dp)),
+                                        )
+                                    } else {
+                                        SoodohIcon(
+                                            imageVector = PixelIcons.Zap,
+                                            contentDescription = null,
+                                            tint = colors.textDefault,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                    val badge = ext.badgeText?.takeIf { it.isNotBlank() }
+                                    if (badge != null) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(colors.brand500)
+                                                .padding(horizontal = 3.dp, vertical = 0.5.dp),
+                                        ) {
+                                            BasicText(
+                                                text = badge,
+                                                style = SoodohType.Caption.copy(
+                                                    color = colors.onBrand,
+                                                    fontSize = androidx.compose.ui.unit.TextUnit(8.5f, androidx.compose.ui.unit.TextUnitType.Sp),
+                                                    fontWeight = FontWeight.Bold,
+                                                ),
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
+                                }
+                                BasicText(
+                                    text = ext.name,
+                                    style = SoodohType.Caption.copy(
+                                        color = colors.textDefault,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+
                 if (activeTab.isNewTab) {
                     // Home quick action tile row
                     Row(
@@ -1139,10 +1296,76 @@ private fun SoodohBrowserRoot(
                             icon = PixelIcons.Monitor,
                             label = if (activeTab.isDesktopMode) "Mobile site" else "Desktop site",
                             onClick = {
+                                val next = !activeTab.isDesktopMode
                                 showMoreSheet = false
-                                store.toggleDesktopMode()
+                                store.toggleDesktopMode(reload = false)
+                                pool.setDesktopMode(activeTab.id, next, reload = true)
                             },
                         )
+                        MenuRowDivider()
+                        val hostDisabled = remember(activeTab.url, activeTab.domain, shieldDisabledHosts) {
+                            SoodohPreferences.isShieldDisabledForHost(activeTab.url.ifBlank { activeTab.domain })
+                        }
+                        SoodohSheetRow(
+                            icon = PixelIcons.Shield,
+                            label = "Shields for site",
+                            trailingText = if (hostDisabled) "Off" else "On",
+                            onClick = {
+                                SoodohPreferences.toggleShieldForHost(
+                                    context,
+                                    activeTab.url.ifBlank { activeTab.domain },
+                                )
+                                store.reloadActiveTab()
+                                showMoreSheet = false
+                            },
+                        )
+                        MenuRowDivider()
+                        val tabMuted = remember(activeTab.id, showMoreSheet) {
+                            if (showMoreSheet) pool.isAudioMuted(activeTab.id) else false
+                        }
+                        SoodohSheetRow(
+                            icon = PixelIcons.Zap,
+                            label = if (tabMuted) "Unmute tab" else "Mute tab",
+                            trailingText = if (tabMuted) "Muted" else null,
+                            onClick = {
+                                pool.toggleAudioMute(activeTab.id)
+                                showMoreSheet = false
+                            },
+                        )
+                        MenuRowDivider()
+                        SoodohSheetRow(
+                            icon = PixelIcons.Download,
+                            label = "Save as PDF",
+                            onClick = {
+                                showMoreSheet = false
+                                pool.savePageAsPdf(activeTab.id, activeTab.title.ifBlank { activeTab.domain }) {}
+                            },
+                        )
+                        MenuRowDivider()
+                        SoodohSheetRow(
+                            icon = PixelIcons.Copy,
+                            label = "Print",
+                            onClick = {
+                                showMoreSheet = false
+                                pool.printPage(activeTab.id)
+                            },
+                        )
+                        val cwsExtId = remember(activeTab.url) {
+                            ExtensionsManager.parseChromeWebStoreExtensionId(activeTab.url)
+                        }
+                        if (cwsExtId != null) {
+                            MenuRowDivider()
+                            SoodohSheetRow(
+                                icon = PixelIcons.Plus,
+                                label = "Install extension",
+                                trailingText = "Web Store",
+                                onClick = {
+                                    showMoreSheet = false
+                                    ExtensionsManager.installFromChromeWebStore(context, activeTab.url)
+                                    showExtensionsScreen = true
+                                },
+                            )
+                        }
                     }
                 }
 
@@ -1201,6 +1424,27 @@ private fun SoodohBrowserRoot(
                             store.openPanel(OverlayPanel.MANAGE_FOLDERS)
                         },
                     )
+                    MenuRowDivider()
+                    SoodohSheetRow(
+                        icon = PixelIcons.Grid,
+                        label = "Widgets",
+                        trailingText = if (activeFolder.widgets.isNotEmpty()) "${activeFolder.widgets.size}" else null,
+                        onClick = {
+                            showMoreSheet = false
+                            showWidgetsSheet = true
+                        },
+                    )
+                    MenuRowDivider()
+                    val installedExtensions by ExtensionsManager.extensions.collectAsStateWithLifecycle()
+                    SoodohSheetRow(
+                        icon = PixelIcons.Zap,
+                        label = "Extensions",
+                        trailingText = if (installedExtensions.isNotEmpty()) "${installedExtensions.size}" else null,
+                        onClick = {
+                            showMoreSheet = false
+                            showExtensionsScreen = true
+                        },
+                    )
                 }
 
                 // Appearance & Settings group
@@ -1226,16 +1470,41 @@ private fun SoodohBrowserRoot(
             }
         }
 
+        WidgetsSheet(
+            visible = showWidgetsSheet,
+            activeFolderName = activeFolder.name,
+            onAddWidget = { type, size ->
+                store.addWidgetToFolder(activeFolder.id, type, size)
+            },
+            onDismiss = { showWidgetsSheet = false },
+        )
+
         SettingsDialog(
             visible = showSettingsDialog,
             settings = state.settings,
             archivedCount = state.archivedTabs.size,
             hibernationTimeout = hibernationTimeout,
             desktopSiteDefault = desktopSiteDefault,
+            isDarkTheme = isDarkTheme,
             onDismiss = { showSettingsDialog = false },
             onThemeChange = { store.setThemePreference(it) },
-            onSearchEngineChange = { store.setSearchEngine(it) },
             onTabBarStyleChange = { store.setTabBarStyle(it) },
+            onWallpaperChange = { store.setHomepageWallpaper(it) },
+            onPickWallpaperPhoto = {
+                wallpaperPicker.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                )
+            },
+            onRemoveWallpaperPhoto = {
+                val oldPath = state.settings.homepageWallpaperPhotoPath
+                store.setHomepageWallpaperPhoto("")
+                clearWallpaperPhoto(oldPath)
+            },
+            onSpeedDialLayoutChange = { store.setSpeedDialLayout(it) },
+            onSpeedDialColumnsChange = { store.setSpeedDialColumns(it) },
+            onShowSpeedDialTitlesChange = { store.setShowSpeedDialTitles(it) },
+            onOpenExtensions = { showExtensionsScreen = true },
+            onSearchEngineChange = { store.setSearchEngine(it) },
             onAutoArchiveChange = { store.setAutoArchive(it) },
             onHibernationTimeoutChange = { SoodohPreferences.setTabHibernationTimeout(context, it) },
             onDesktopSiteDefaultChange = { SoodohPreferences.setDesktopSiteDefault(context, it) },
@@ -1261,6 +1530,35 @@ private fun SoodohBrowserRoot(
         FilterListsScreen(
             visible = showFilterListsScreen,
             onDismiss = { showFilterListsScreen = false },
+        )
+
+        ExtensionsScreen(
+            visible = showExtensionsScreen,
+            onInstallArchiveClick = {
+                extensionPicker.launch(
+                    arrayOf("application/zip", "application/x-chrome-extension", "application/octet-stream", "*/*"),
+                )
+            },
+            onOpenExtensionPage = { url, title ->
+                val isOptionsPage = title.endsWith("settings", ignoreCase = true)
+                showExtensionsScreen = false
+                if (isOptionsPage) {
+                    store.openNewTab(focusSearch = false, url = url, switchToIt = true)
+                } else {
+                    activeExtPopup = title to url
+                }
+            },
+            onDismiss = { showExtensionsScreen = false },
+        )
+
+        ExtensionPopupSheet(
+            visible = activeExtPopup != null,
+            title = activeExtPopup?.first.orEmpty(),
+            popupUrl = activeExtPopup?.second,
+            onOpenFullTab = { url ->
+                store.openNewTab(focusSearch = false, url = url, switchToIt = true)
+            },
+            onDismiss = { activeExtPopup = null },
         )
 
         AboutScreen(

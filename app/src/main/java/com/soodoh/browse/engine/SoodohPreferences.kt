@@ -35,6 +35,8 @@ object SoodohPreferences {
     private const val KEY_DARK_MODE_WEB = "dark_mode_websites"
     private const val KEY_DESKTOP_DEFAULT = "desktop_site_default"
     private const val KEY_TAB_HIBERNATION_TIMEOUT = "tab_hibernation_timeout"
+    private const val KEY_SHIELD_DISABLED_HOSTS = "shield_disabled_hosts"
+    private const val KEY_PINNED_EXTENSIONS = "pinned_extension_ids"
 
     @Volatile
     private var prefs: SharedPreferences? = null
@@ -55,6 +57,12 @@ object SoodohPreferences {
     private val _tabHibernationTimeout = MutableStateFlow(TabHibernationTimeout.TEN_MINUTES)
     val tabHibernationTimeout: StateFlow<TabHibernationTimeout> = _tabHibernationTimeout.asStateFlow()
 
+    private val _shieldDisabledHosts = MutableStateFlow<Set<String>>(emptySet())
+    val shieldDisabledHosts: StateFlow<Set<String>> = _shieldDisabledHosts.asStateFlow()
+
+    private val _pinnedExtensionIds = MutableStateFlow<Set<String>>(emptySet())
+    val pinnedExtensionIds: StateFlow<Set<String>> = _pinnedExtensionIds.asStateFlow()
+
     fun init(context: Context) {
         if (prefs != null) return
         synchronized(this) {
@@ -71,7 +79,59 @@ object SoodohPreferences {
             _desktopSiteDefault.value = sp.getBoolean(KEY_DESKTOP_DEFAULT, false)
             _tabHibernationTimeout.value =
                 TabHibernationTimeout.fromKey(sp.getString(KEY_TAB_HIBERNATION_TIMEOUT, null))
+            _shieldDisabledHosts.value = sp.getStringSet(KEY_SHIELD_DISABLED_HOSTS, emptySet())
+                ?.map { it.lowercase() }
+                ?.filter { it.isNotBlank() }
+                ?.toSet()
+                .orEmpty()
+            _pinnedExtensionIds.value = sp.getStringSet(KEY_PINNED_EXTENSIONS, emptySet())
+                ?.filter { it.isNotBlank() }
+                ?.toSet()
+                .orEmpty()
         }
+    }
+
+    fun isExtensionPinned(id: String): Boolean = id in _pinnedExtensionIds.value
+
+    fun toggleExtensionPinned(context: Context, id: String): Boolean {
+        init(context)
+        if (id.isBlank()) return false
+        val current = _pinnedExtensionIds.value
+        val nowPinned = id !in current
+        val next = if (nowPinned) current + id else current - id
+        _pinnedExtensionIds.value = next
+        prefs?.edit()?.putStringSet(KEY_PINNED_EXTENSIONS, next)?.apply()
+        return nowPinned
+    }
+
+    fun unpinExtension(context: Context, id: String) {
+        init(context)
+        val current = _pinnedExtensionIds.value
+        if (id !in current) return
+        val next = current - id
+        _pinnedExtensionIds.value = next
+        prefs?.edit()?.putStringSet(KEY_PINNED_EXTENSIONS, next)?.apply()
+    }
+
+    fun isShieldDisabledForHost(hostOrUrl: String): Boolean {
+        val disabled = _shieldDisabledHosts.value
+        if (disabled.isEmpty() || hostOrUrl.isBlank()) return false
+        val host = extractCleanHost(hostOrUrl).lowercase()
+        if (host.isEmpty()) return false
+        return disabled.any { host == it || host.endsWith(".$it") }
+    }
+
+    fun toggleShieldForHost(context: Context, hostOrUrl: String): Boolean {
+        init(context)
+        val host = extractCleanHost(hostOrUrl).lowercase()
+        if (host.isEmpty()) return false
+        val current = _shieldDisabledHosts.value
+        val nowDisabled = host !in current
+        val next = if (nowDisabled) current + host else current - host
+        _shieldDisabledHosts.value = next
+        prefs?.edit()?.putStringSet(KEY_SHIELD_DISABLED_HOSTS, next)?.apply()
+        SoodohEngine.syncAdBlockExceptions(next)
+        return nowDisabled
     }
 
     fun isSystemDark(context: Context): Boolean =

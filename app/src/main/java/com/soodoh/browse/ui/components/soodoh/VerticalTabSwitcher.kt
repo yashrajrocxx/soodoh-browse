@@ -47,7 +47,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
@@ -264,7 +263,7 @@ fun VerticalTabSwitcher(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
-                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 92.dp),
+                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 84.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -288,61 +287,75 @@ fun VerticalTabSwitcher(
             }
         }
 
-        // Subtle bottom fade behind dock
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .height(84.dp)
-                .background(
-                    Brush.verticalGradient(
-                        0f to Color.Transparent,
-                        0.55f to colors.bgSidebar.copy(alpha = 0.92f),
-                        1f to colors.bgSidebar,
-                    ),
-                ),
-        )
-
-        // Floating bottom dock
+        // Clean standalone floating action pair matching FloatingBottomBar geometry
+        val actionShape = remember { RoundedCornerShape(12.dp) }
         Row(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val dockShape = remember { CircleShape }
-            Row(
+            TactileButton(
+                onClick = onNewTab,
+                variant = TactileButtonVariant.Primary,
+                shape = actionShape,
+                horizontalPadding = 18.dp,
                 modifier = Modifier
-                    .height(46.dp)
-                    .shadow(8.dp, dockShape, ambientColor = colors.shadowAmbient, spotColor = colors.shadowSpot)
-                    .clip(dockShape)
-                    .background(colors.bgCard)
-                    .border(SoodohMetrics.Hairline, colors.borderDarker, dockShape)
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TactileLabelButton(
-                    label = "New tab",
-                    leadingIcon = PixelIcons.Plus,
-                    variant = TactileButtonVariant.Primary,
-                    size = TactileButtonSize.Compact,
-                    onClick = onNewTab,
-                    modifier = Modifier
-                        .height(38.dp)
-                        .testTag("switcher_new_tab"),
-                )
-                TactileLabelButton(
-                    label = "Private",
-                    leadingIcon = PixelIcons.Shield,
-                    variant = TactileButtonVariant.Soft,
-                    size = TactileButtonSize.Compact,
-                    onClick = onNewPrivateTab,
-                    modifier = Modifier
-                        .height(38.dp)
-                        .testTag("switcher_new_private_tab"),
-                )
+                    .height(48.dp)
+                    .testTag("switcher_new_tab"),
+            ) { fg ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    SoodohIcon(
+                        imageVector = PixelIcons.Plus,
+                        contentDescription = null,
+                        tint = fg,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    BasicText(
+                        text = "New tab",
+                        style = SoodohType.Label.copy(
+                            color = fg,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            TactileButton(
+                onClick = onNewPrivateTab,
+                variant = TactileButtonVariant.Light,
+                shape = actionShape,
+                horizontalPadding = 16.dp,
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("switcher_new_private_tab"),
+            ) { fg ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    SoodohIcon(
+                        imageVector = PixelIcons.Shield,
+                        contentDescription = null,
+                        tint = colors.textSubtle,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    BasicText(
+                        text = "Private",
+                        style = SoodohType.Label.copy(
+                            color = fg,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        maxLines = 1,
+                    )
+                }
             }
         }
     }

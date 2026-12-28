@@ -133,8 +133,8 @@ interface SoodohTabDelegate {
      */
     fun onCreateWindow(session: SoodohTabSession, targetUrl: String, userGesture: Boolean): Boolean = false
 
-    /** A popup tab requested `window.close()`. */
-    fun onCloseWindow(session: SoodohTabSession) = Unit
+    /** A popup tab requested `window.close()`. [popupBrowser] is the closing child browser, never [session]'s opener browser. */
+    fun onCloseWindow(session: SoodohTabSession, popupBrowser: CefriumBrowser) = Unit
 
     /** Download lifecycle callback for UI progress rows / snackbars. */
     fun onDownloadEvent(session: SoodohTabSession, event: DownloadEvent) = Unit

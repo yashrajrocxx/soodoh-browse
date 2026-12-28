@@ -6,7 +6,7 @@
     pure <strong>Jetpack Compose</strong> UI, and native Rust <strong>adblock-rust</strong> content blocking.
   </p>
   <p>
-    <strong>v0.2-beta</strong> &middot; Android 10+ (<code>arm64-v8a</code>) &middot; Zero Android <code>WebView</code>
+    <strong>v0.3-beta</strong> &middot; Android 10+ (<code>arm64-v8a</code>) &middot; Zero Android <code>WebView</code>
   </p>
 </div>
 
@@ -14,7 +14,31 @@
 
 ## Engine Note
 
-`soodoh-browse` runs a **full Chromium 158 rendering engine** embedded through **Cefrium 0.23.0** (`minSdk 29`, `targetSdk 37`, `arm64-v8a` only). It does **not** use Gecko and does **not** use Android System `WebView`.
+`soodoh-browse` runs a **full Chromium 158 rendering engine** embedded through **Cefrium 0.24.1** (`minSdk 29`, `targetSdk 37`, `arm64-v8a` only). It does **not** use Gecko and does **not** use Android System `WebView`.
+
+## What's New in v0.3-beta
+
+- **Cefrium 0.24.1 upgrade and Manifest V3 extensions**:
+  - Added a dedicated **Extensions** manager (`ExtensionsScreen`) supporting local `.zip` / `.crx` archives (CRX2 and CRX3) plus direct **Chrome Web Store** installation.
+  - On Chrome Web Store extension pages, the original desktop-only button is replaced with a single Trusted-Types-safe button aware of install state (`Add to Soodoh`, spinning `Installing...`, and `Remove from Soodoh`).
+  - Displays real extension icons parsed from `manifest.json`, enable/disable toggles, `Open` (floating `ExtensionPopupSheet` over the active tab), `Settings` (full tab for `options_page`), and **Pin** toggles rendered as a minimal horizontally scrollable strip inside the 3-dot Menu.
+- **Native Chromium downloads and notifications**:
+  - Replaced the custom HTTP download manager with Chromium's native `CefriumDownloadClient` stack (cookies, POST downloads, redirects, `blob:`/`data:`, resume, and APK install flow).
+  - Keyed live downloads strictly by Chromium's unique `item.id` to eliminate duplicate temp-name rows and cross-canceled handles, while loading historical completed files once from `CefriumProfile.getDownloads()`.
+  - Added Android shade notifications (`DownloadNotificationHelper` + `DownloadActionReceiver`) with live progress, `Pause` / `Resume` / `Cancel` actions, and tap-to-open completion alerts.
+  - Redesigned the Downloads sheet with tap-filename-to-open, compact inline `Rename` (`File` and `MediaStore`), `Share`, `Retry`, and `Delete` icons, plus a smoother curved-arc fly-into-bottom-bar animation.
+- **Theme-matched internal pages with animated companion**:
+  - Registered `SoodohContentServer` on `https://soodoh.internal` (`soodoh://info`, `soodoh://offline`).
+  - Ported the 3D-extruded 12x10 pixel-art companion from `soodoh-ui/VoiceBlobCanvas.tsx`: warm interactive companion on `soodoh://info` and a muted signal-lost animation on `soodoh://offline`.
+- **Site permissions, Accept-Language, and shields**:
+  - Declared `CAMERA`, `RECORD_AUDIO`, `MODIFY_AUDIO_SETTINGS`, `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`, `POST_NOTIFICATIONS`, and `NFC` in `AndroidManifest.xml`, and wired Android runtime permission prompts in both `MainActivity` and `LinkViewerActivity`.
+  - Auto-syncs `CefriumProfile.setAcceptLanguages` from Android's system locale list (for example `en-IN,en`).
+  - Added per-site Shields allowlist (`setAdBlockExceptions`), tab mute/unmute, Save as PDF, Print, and YouTube cosmetic plus video-ad auto-skip injected via `addDocumentStartJavaScript`.
+- **Speed Dial, widgets, wallpapers, and UX fixes**:
+  - Added homepage wallpapers (`Solid`, native AGSL/Canvas monochromatic `Shimmer`, and custom photo picker).
+  - Added `1x2`, `2x2`, and `2x4` **Ad shield** and **Clock** widgets on a pixel-aligned 3/4/5-column invisible packing grid, with Grid/List layout and Show titles settings.
+  - Fixed widget long-hold dropdown and resize bar dismissal (outer click bubbling guard), fixed `3 cols` segmented control clamping, fixed Settings logo tap triggering keyboard focus, and redesigned `Clear browsing data` as a grouped Settings row.
+  - Fixed bottom-bar hiding on YouTube Shorts, Instagram Reels, and inner-container feeds, fixed Desktop site User-Agent switching (`m.` to `www.`), removed the 3-dot Menu header title, and updated fresh-install defaults (`System` theme, `Icon + name` tab bar, `Shimmer` wallpaper, `Grid` 4 cols with titles, `2x2` Ad shield widget).
 
 ## What's New in v0.2-beta
 
@@ -181,5 +205,5 @@ Prebuilt `arm64-v8a` beta APKs are published on [GitHub Releases](https://github
 
 ## Versioning & License
 
-Current release: **`v0.2-beta`** (`versionCode 103`).
+Current release: **`v0.3-beta`** (`versionCode 104`).
 The native Rust ad-block bridge (`native-adblock/`) uses `adblock-rust` under **MPL-2.0**.

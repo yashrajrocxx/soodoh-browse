@@ -101,23 +101,25 @@ class SoodohTabSession(
     private var lastPopupUrl: String = ""
     private var lastPopupAtMs: Long = 0L
     private var adoptedPopup: Boolean = false
+    @Volatile
+    internal var openerSession: WeakReference<SoodohTabSession>? = null
     private val pendingThemeRunnables = mutableListOf<Runnable>()
+    private var pendingCosmeticRunnable: Runnable? = null
+    private var cosmeticDocStartHandler: CefriumBrowser.ScriptHandler? = null
+    private var cosmeticDocStartOrigin: String = ""
     private var attachedGestureManager: GestureListenerManager? = null
     private var attachedGestureListener: GestureStateListener? = null
     private var attachedWebContents: WebContents? = null
     private var attachedOverscrollWc: WebContents? = null
     private var rootScrollActive: Boolean = false
     @Volatile
+    internal var touchDownScrollYPx: Int = 0
+    @Volatile
     internal var compositorMovedThisGesture: Boolean = false
     @Volatile
     internal var onNativePullStarted: (() -> Unit)? = null
     @Volatile
     internal var onNativePullReset: (() -> Unit)? = null
-
-    /** Tracks staged temp download paths that must be moved into MediaStore.Downloads on completion. */
-    private val stagedDownloads = ConcurrentHashMap<String, String>()
-    /** Tracks last emitted download percent per download ID to avoid spamming UI recompositions. */
-    private val lastDownloadPercent = ConcurrentHashMap<Int, Int>()
 
     private val _state = MutableStateFlow(
         TabState(
@@ -232,8 +234,14 @@ class SoodohTabSession(
      * `window.opener`, sign-in flows, and server redirects continue uninterrupted
      * without spawning a duplicate navigation on the opener tab.
      */
-    internal fun adoptPopupBrowser(popup: CefriumBrowser, initialUrl: String, activity: Activity?) {
+    internal fun adoptPopupBrowser(
+        popup: CefriumBrowser,
+        initialUrl: String,
+        activity: Activity?,
+        opener: SoodohTabSession? = null,
+    ) {
         attachedActivity = activity?.let { WeakReference(it) }
+        openerSession = opener?.let { WeakReference(it) }
         browser = popup
         adoptedPopup = true
         SoodohEngine.markActive(this)
@@ -254,9 +262,10 @@ class SoodohTabSession(
         }
         wireClients(popup)
         ensureScrollObserver(popup)
+        val resolvedUrl = initialUrl.ifBlank { runCatching { popup.url }.getOrDefault("") }
         _state.update {
             it.copy(
-                url = initialUrl.ifBlank { runCatching { popup.url }.getOrDefault("") },
+                url = resolvedUrl.ifBlank { "about:blank" },
                 isLoading = true,
                 progress = 12,
                 isHibernated = false,
@@ -273,6 +282,30 @@ class SoodohTabSession(
 
     private fun handleExternalIntent(browser: CefriumBrowser, url: String): Boolean {
         val scheme = Uri.parse(url).scheme?.lowercase() ?: return false
+        if (scheme == "soodoh-ext-install") {
+            val extId = url.substringAfter("://").substringBefore('/').substringBefore('?').trim()
+            val ctx = attachedActivity?.get()?.applicationContext
+            if (ctx != null && ExtensionsManager.parseChromeWebStoreExtensionId(extId) != null) {
+                runOnMain {
+                    ExtensionsManager.installFromChromeWebStore(ctx, extId) {
+                        maybeInjectChromeWebStoreButton(browser, runCatching { browser.url }.getOrNull().orEmpty())
+                    }
+                    maybeInjectChromeWebStoreButton(browser, runCatching { browser.url }.getOrNull().orEmpty())
+                }
+            }
+            return true
+        }
+        if (scheme == "soodoh-ext-remove") {
+            val extId = url.substringAfter("://").substringBefore('/').substringBefore('?').trim()
+            val ctx = attachedActivity?.get()?.applicationContext
+            if (ctx != null && ExtensionsManager.parseChromeWebStoreExtensionId(extId) != null) {
+                runOnMain {
+                    ExtensionsManager.removeByCwsId(ctx, extId)
+                    maybeInjectChromeWebStoreButton(browser, runCatching { browser.url }.getOrNull().orEmpty())
+                }
+            }
+            return true
+        }
         if (scheme in INTERNAL_WEB_SCHEMES) return false
 
         val activity = attachedActivity?.get() ?: return false
@@ -305,6 +338,180 @@ class SoodohTabSession(
     private fun cancelPendingThemeExtractions() {
         pendingThemeRunnables.forEach { mainHandler.removeCallbacks(it) }
         pendingThemeRunnables.clear()
+        pendingCosmeticRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingCosmeticRunnable = null
+    }
+
+    private fun clearDocStartCosmeticScript() {
+        cosmeticDocStartHandler?.let { runCatching { it.remove() } }
+        cosmeticDocStartHandler = null
+        cosmeticDocStartOrigin = ""
+    }
+
+    /** Installs a zero-flash document-start stylesheet script for the given origin via Cefrium 0.24.1. */
+    internal fun maybeInjectChromeWebStoreButton(b: CefriumBrowser, url: String) {
+        val extId = ExtensionsManager.parseChromeWebStoreExtensionId(url) ?: return
+        val installed = ExtensionsManager.isInstalled(extId)
+        val busy = ExtensionsManager.isBusy.value
+        val js = """
+            (function() {
+              const extId = '$extId';
+              const installed = $installed;
+              const busy = $busy;
+              if (!document.getElementById('soodoh-cws-style')) {
+                const st = document.createElement('style');
+                st.id = 'soodoh-cws-style';
+                st.textContent = '@keyframes soodohSpin{to{transform:rotate(360deg)}}';
+                (document.head || document.documentElement).appendChild(st);
+              }
+              function renderButtonState(btn) {
+                while (btn.firstChild) btn.removeChild(btn.firstChild);
+                btn.disabled = busy;
+                if (busy) {
+                  const spinner = document.createElement('span');
+                  spinner.style.cssText = 'width:15px;height:15px;border:2px solid rgba(255,255,255,0.35);border-top-color:#fff;border-radius:50%;display:inline-block;animation:soodohSpin .7s linear infinite;';
+                  const label = document.createElement('span');
+                  label.textContent = 'Installing...';
+                  btn.appendChild(spinner);
+                  btn.appendChild(label);
+                  btn.style.background = '#fa5d19';
+                  btn.style.border = 'none';
+                  btn.style.color = '#ffffff';
+                  btn.style.opacity = '0.92';
+                } else if (installed) {
+                  const label = document.createElement('span');
+                  label.textContent = 'Remove from Soodoh';
+                  btn.appendChild(label);
+                  btn.style.background = 'rgba(229,72,77,0.18)';
+                  btn.style.border = '1px solid rgba(229,72,77,0.6)';
+                  btn.style.color = '#ff8b8e';
+                  btn.style.opacity = '1';
+                } else {
+                  const label = document.createElement('span');
+                  label.textContent = 'Add to Soodoh';
+                  btn.appendChild(label);
+                  btn.style.background = '#fa5d19';
+                  btn.style.border = 'none';
+                  btn.style.color = '#ffffff';
+                  btn.style.opacity = '1';
+                }
+              }
+              function setLoadingLabel(btn, text, withSpinner) {
+                while (btn.firstChild) btn.removeChild(btn.firstChild);
+                if (withSpinner) {
+                  const spinner = document.createElement('span');
+                  spinner.style.cssText = 'width:15px;height:15px;border:2px solid rgba(255,255,255,0.35);border-top-color:#fff;border-radius:50%;display:inline-block;animation:soodohSpin .7s linear infinite;';
+                  btn.appendChild(spinner);
+                }
+                const label = document.createElement('span');
+                label.textContent = text;
+                btn.appendChild(label);
+              }
+              function decorate() {
+                const existing = document.getElementById('soodoh-cws-btn');
+                if (existing) {
+                  existing.dataset.installed = installed ? '1' : '0';
+                  existing.dataset.busy = busy ? '1' : '0';
+                  renderButtonState(existing);
+                  return true;
+                }
+                const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
+                const target = buttons.find(el => {
+                  const t = (el.innerText || el.textContent || '').trim().toLowerCase();
+                  return t.includes('added to desktop') ||
+                    t.includes('add to chrome') ||
+                    t.includes('available on chrome') ||
+                    t.includes('remove from chrome') ||
+                    t.includes('get extension');
+                });
+                if (!target) return false;
+                const btn = document.createElement('button');
+                btn.id = 'soodoh-cws-btn';
+                btn.type = 'button';
+                btn.dataset.installed = installed ? '1' : '0';
+                btn.dataset.busy = busy ? '1' : '0';
+                btn.style.cssText = [
+                  'display:inline-flex',
+                  'align-items:center',
+                  'justify-content:center',
+                  'gap:8px',
+                  'width:100%',
+                  'max-width:360px',
+                  'padding:13px 22px',
+                  'border-radius:999px',
+                  'font:600 15px/1 -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif',
+                  'cursor:pointer',
+                  'transition:transform .12s ease,opacity .12s ease,background .18s ease'
+                ].join(';');
+                renderButtonState(btn);
+                btn.addEventListener('click', function(e) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (btn.dataset.busy === '1') return;
+                  if (btn.dataset.installed === '1') {
+                    btn.dataset.busy = '1';
+                    setLoadingLabel(btn, 'Removing...', false);
+                    window.location.href = 'soodoh-ext-remove://' + extId;
+                  } else {
+                    btn.dataset.busy = '1';
+                    setLoadingLabel(btn, 'Installing...', true);
+                    window.location.href = 'soodoh-ext-install://' + extId;
+                  }
+                });
+                const host = target.parentElement;
+                if (host) {
+                  host.style.display = 'flex';
+                  host.style.justifyContent = 'center';
+                  host.insertBefore(btn, target);
+                } else {
+                  target.insertAdjacentElement('afterend', btn);
+                }
+                // Hide original Chrome Web Store desktop-only button only after ours is mounted cleanly!
+                target.style.display = 'none';
+                return true;
+              }
+              if (!decorate()) {
+                let tries = 0;
+                const timer = setInterval(() => {
+                  tries++;
+                  if (decorate() || tries > 15) clearInterval(timer);
+                }, 350);
+              }
+            })();
+        """.trimIndent()
+        runOnMain { runCatching { b.evaluateJavaScript(js) } }
+    }
+
+    private fun installDocumentStartCosmetics(b: CefriumBrowser, url: String) {
+        if (!SoodohPreferences.adBlockEnabled.value || !AdBlockFilterManager.cosmeticEnabled.value) {
+            clearDocStartCosmeticScript()
+            return
+        }
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return
+        val scheme = uri.scheme ?: return
+        val host = uri.host ?: return
+        if (scheme != "http" && scheme != "https") return
+        if (SoodohPreferences.isShieldDisabledForHost(host)) {
+            clearDocStartCosmeticScript()
+            return
+        }
+        val origin = "$scheme://$host"
+        if (origin == cosmeticDocStartOrigin && cosmeticDocStartHandler != null) return
+        val baseScript = AdBlockFilterManager.buildCosmeticScript(url).orEmpty()
+        val ytExtra = if (host.equals("youtube.com", ignoreCase = true) ||
+            host.endsWith(".youtube.com", ignoreCase = true)
+        ) {
+            YOUTUBE_AD_CLEANER_JS
+        } else {
+            ""
+        }
+        val script = (baseScript + "\n" + ytExtra).trim()
+        if (script.isEmpty()) return
+        clearDocStartCosmeticScript()
+        runCatching {
+            cosmeticDocStartHandler = b.addDocumentStartJavaScript(script, setOf(origin))
+            cosmeticDocStartOrigin = origin
+        }
     }
 
     private fun applyCosmeticFiltering(b: CefriumBrowser, includeGenericScan: Boolean) {
@@ -318,37 +525,52 @@ class SoodohTabSession(
         }
 
         if (!includeGenericScan) return
-        runCatching {
-            b.evaluateJavaScript(AdBlockFilterManager.buildGenericCollectorJs()) { raw ->
-                if (raw.isNullOrBlank()) return@evaluateJavaScript
-                val unquoted = runCatching {
-                    val trimmed = raw.trim()
-                    if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
-                        org.json.JSONTokener(trimmed).nextValue() as? String ?: ""
-                    } else {
-                        trimmed
-                    }
-                }.getOrDefault("")
-                if (unquoted.isBlank()) return@evaluateJavaScript
-                SoodohEngine.ioScope.launch {
-                    val obj = runCatching { org.json.JSONObject(unquoted) }.getOrNull() ?: return@launch
-                    val classesJson = obj.optJSONArray("c")?.toString() ?: "[]"
-                    val idsJson = obj.optJSONArray("i")?.toString() ?: "[]"
-                    val css = AdBlockFilterManager.resolveGenericCosmeticCss(currentUrl, classesJson, idsJson)
-                    if (!css.isNullOrBlank()) {
-                        val injectJs = AdBlockFilterManager.buildGenericCssInjectJs(css)
-                        runOnMain {
-                            if (browser === b) {
-                                runCatching { b.evaluateJavaScript(injectJs) }
+        pendingCosmeticRunnable?.let { mainHandler.removeCallbacks(it) }
+        val task = Runnable {
+            pendingCosmeticRunnable = null
+            if (browser !== b) return@Runnable
+            if (!SoodohPreferences.adBlockEnabled.value || !AdBlockFilterManager.cosmeticEnabled.value) return@Runnable
+            val liveUrl = runCatching { b.url }.getOrNull().orEmpty()
+            if (liveUrl != currentUrl) return@Runnable
+            runCatching {
+                b.evaluateJavaScript(AdBlockFilterManager.buildGenericCollectorJs()) { raw ->
+                    if (raw.isNullOrBlank()) return@evaluateJavaScript
+                    val unquoted = runCatching {
+                        val trimmed = raw.trim()
+                        if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+                            org.json.JSONTokener(trimmed).nextValue() as? String ?: ""
+                        } else {
+                            trimmed
+                        }
+                    }.getOrDefault("")
+                    if (unquoted.isBlank()) return@evaluateJavaScript
+                    SoodohEngine.ioScope.launch {
+                        val obj = runCatching { org.json.JSONObject(unquoted) }.getOrNull() ?: return@launch
+                        val classesJson = obj.optJSONArray("c")?.toString() ?: "[]"
+                        val idsJson = obj.optJSONArray("i")?.toString() ?: "[]"
+                        val css = AdBlockFilterManager.resolveGenericCosmeticCss(currentUrl, classesJson, idsJson)
+                        if (!css.isNullOrBlank()) {
+                            val injectJs = AdBlockFilterManager.buildGenericCssInjectJs(css)
+                            runOnMain {
+                                if (browser === b) {
+                                    runCatching { b.evaluateJavaScript(injectJs) }
+                                }
                             }
                         }
                     }
                 }
             }
         }
+        pendingCosmeticRunnable = task
+        // Defer full DOM class/id scanning past initial load and benchmark bursts.
+        mainHandler.postDelayed(task, 1400L)
     }
 
-    private fun scheduleThemeColorExtraction(b: CefriumBrowser, allowNull: Boolean) {
+    private fun scheduleThemeColorExtraction(
+        b: CefriumBrowser,
+        allowNull: Boolean,
+        onResult: ((Int?) -> Unit)? = null,
+    ) {
         val currentUrl = runCatching { b.url }.getOrNull().orEmpty()
         if (!currentUrl.startsWith("http://") && !currentUrl.startsWith("https://")) return
         val act = attachedActivity?.get()
@@ -359,6 +581,7 @@ class SoodohTabSession(
                 if (parsed != null || allowNull) {
                     activeDelegate()?.onThemeColorChanged(this@SoodohTabSession, parsed)
                 }
+                onResult?.invoke(parsed)
             }
         }
     }
@@ -366,16 +589,17 @@ class SoodohTabSession(
     private fun scheduleThemeColorPasses(b: CefriumBrowser, url: String) {
         cancelPendingThemeExtractions()
         lastThemeExtractionUrl = url
-        scheduleThemeColorExtraction(b, allowNull = true)
-        listOf(300L, 900L).forEach { delayMs ->
-            val r = Runnable {
-                val activeBrowser = browser
-                if (activeBrowser === b && lastThemeExtractionUrl == url) {
-                    scheduleThemeColorExtraction(b, allowNull = false)
+        scheduleThemeColorExtraction(b, allowNull = true) { resolved ->
+            // Only schedule a delayed follow-up pass if the first pass did not resolve a color.
+            if (resolved == null && browser === b && lastThemeExtractionUrl == url) {
+                val r = Runnable {
+                    if (browser === b && lastThemeExtractionUrl == url) {
+                        scheduleThemeColorExtraction(b, allowNull = false)
+                    }
                 }
+                pendingThemeRunnables.add(r)
+                mainHandler.postDelayed(r, 650L)
             }
-            pendingThemeRunnables.add(r)
-            mainHandler.postDelayed(r, delayMs)
         }
     }
 
@@ -399,12 +623,14 @@ class SoodohTabSession(
                     }
                     if (url != lastThemeExtractionUrl && url.startsWith("http")) {
                         scheduleThemeColorExtraction(browser, allowNull = false)
+                        maybeInjectChromeWebStoreButton(browser, url)
                     }
                 }
 
                 override fun onLoadStart(browser: CefriumBrowser, url: String) {
                     ensureScrollObserver(browser)
                     cancelPendingThemeExtractions()
+                    installDocumentStartCosmetics(browser, url)
                     _state.update {
                         it.copy(
                             url = url,
@@ -419,7 +645,6 @@ class SoodohTabSession(
 
                 override fun onDocumentAvailable(browser: CefriumBrowser) {
                     ensureScrollObserver(browser)
-                    scheduleThemeColorExtraction(browser, allowNull = false)
                     val docUrl = runCatching { browser.url }.getOrNull().orEmpty()
                     if (docUrl.isNotEmpty() && docUrl != lastCosmeticUrl) {
                         lastCosmeticUrl = docUrl
@@ -447,6 +672,7 @@ class SoodohTabSession(
                         val url = runCatching { browser.url }.getOrNull().orEmpty()
                         scheduleThemeColorPasses(browser, url)
                         applyCosmeticFiltering(browser, includeGenericScan = true)
+                        maybeInjectChromeWebStoreButton(browser, url)
                     }
                 }
 
@@ -625,29 +851,34 @@ class SoodohTabSession(
                     userGesture: Boolean,
                 ): Boolean {
                     val normalizedTarget = normalizePopupUrl(targetUrl)
-                    val currentUrl = normalizePopupUrl(runCatching { browser.url }.getOrDefault(_state.value.url))
+                    val isRealWebUrl = normalizedTarget.startsWith("http://") || normalizedTarget.startsWith("https://")
                     val now = SystemClock.elapsedRealtime()
 
-                    // Guard against duplicate popup/redirect fires for the exact same page URL.
-                    if (normalizedTarget.isNotEmpty() &&
-                        (normalizedTarget == currentUrl ||
-                            (normalizedTarget == lastPopupUrl && now - lastPopupAtMs < 650L))
+                    // Only deduplicate rapid duplicate fires for the exact same real http(s) URL.
+                    // Never swallow empty/about:blank popups (used by Google Sign-In, Firebase, Auth0, etc.)
+                    // and never block legitimate user-initiated same-URL opens.
+                    if (isRealWebUrl &&
+                        !userGesture &&
+                        normalizedTarget == lastPopupUrl &&
+                        now - lastPopupAtMs < 400L
                     ) {
                         runCatching { popupBrowser.close() }
                         return true
                     }
 
-                    lastPopupUrl = normalizedTarget
-                    lastPopupAtMs = now
+                    if (isRealWebUrl) {
+                        lastPopupUrl = normalizedTarget
+                        lastPopupAtMs = now
+                    }
 
                     val delegateRef = activeDelegate()
-                    // Prefer adopting the real popup browser so window.opener and redirect chains work cleanly.
+                    // Adopt the real popup browser so window.opener, postMessage, and OAuth chains stay intact.
                     if (delegateRef != null && delegateRef.onCreateWindowPopup(this@SoodohTabSession, popupBrowser, targetUrl, userGesture)) {
                         return true
                     }
 
                     runCatching { popupBrowser.close() }
-                    if (targetUrl.isBlank()) return true
+                    if (!isRealWebUrl) return true
                     val handled = delegateRef?.onCreateWindow(this@SoodohTabSession, targetUrl, userGesture) == true
                     if (!handled) {
                         runOnMain { browser.loadUrl(targetUrl) }
@@ -656,7 +887,12 @@ class SoodohTabSession(
                 }
 
                 override fun onCloseWindow(browser: CefriumBrowser, popupBrowser: CefriumBrowser) {
-                    activeDelegate()?.onCloseWindow(this@SoodohTabSession)
+                    // Cefrium invokes onCloseWindow on the OPENER's chrome client with (opener, closingPopup).
+                    // Always forward popupBrowser so only the closing child tab is removed, never the opener.
+                    if (popupBrowser === browser) return
+                    runOnMain {
+                        activeDelegate()?.onCloseWindow(this@SoodohTabSession, popupBrowser)
+                    }
                 }
             },
         )
@@ -673,42 +909,8 @@ class SoodohTabSession(
                         item.suggestedName?.takeIf { it.isNotBlank() }
                             ?: "download_${System.currentTimeMillis()}",
                     )
-                    val rawUrl = item.url.orEmpty()
-                    val isHttp = rawUrl.startsWith("http://") || rawUrl.startsWith("https://")
-                    if (isHttp && act != null) {
-                        val appCtx = act.applicationContext
-                        val referer = runCatching { browser.url }.getOrDefault("")
-                        val totalHint = item.totalBytes
-                        val mimeHint = item.mimeType
-                        SoodohDownloadManager.init(appCtx)
-                        callback.cancel()
-                        val profile = SoodohEngine.profileFor(isPrivate)
-                        val cookieStarted = runCatching {
-                            profile.cookieManager.getCookies(rawUrl) { cookies ->
-                                val cookieHeader = cookies.orEmpty().joinToString("; ") { "${it.name}=${it.value}" }
-                                SoodohDownloadManager.enqueue(
-                                    url = rawUrl,
-                                    suggestedName = safeName,
-                                    mimeType = mimeHint,
-                                    totalBytesHint = totalHint,
-                                    referer = referer,
-                                    userAgent = if (_state.value.desktopMode) DESKTOP_USER_AGENT else "",
-                                    cookieHeader = cookieHeader,
-                                )
-                            }
-                            true
-                        }.getOrDefault(false)
-                        if (!cookieStarted) {
-                            SoodohDownloadManager.enqueue(
-                                url = rawUrl,
-                                suggestedName = safeName,
-                                mimeType = mimeHint,
-                                totalBytesHint = totalHint,
-                                referer = referer,
-                                userAgent = if (_state.value.desktopMode) DESKTOP_USER_AGENT else "",
-                            )
-                        }
-                        return
+                    if (act != null) {
+                        SoodohDownloadManager.init(act.applicationContext)
                     }
 
                     val publicDownloads =
@@ -716,128 +918,29 @@ class SoodohTabSession(
                     val directWritable =
                         (publicDownloads.exists() || publicDownloads.mkdirs()) && publicDownloads.canWrite()
 
+                    val stagedPath: String?
                     val dest = if (directWritable) {
+                        stagedPath = null
                         uniqueFile(publicDownloads, safeName)
                     } else {
-                        val stageDir = File(act?.cacheDir ?: return callback.cancel(), "dl_stage").apply { mkdirs() }
+                        val cacheRoot = act?.cacheDir ?: return callback.cancel()
+                        val stageDir = File(cacheRoot, "dl_stage").apply { mkdirs() }
                         val staged = uniqueFile(stageDir, safeName)
-                        stagedDownloads[staged.absolutePath] = safeName
+                        stagedPath = staged.absolutePath
                         staged
                     }
 
-                    lastDownloadPercent[item.id] = 0
+                    SoodohDownloadManager.registerBrowserDownload(
+                        browser = browser,
+                        item = item,
+                        fileName = safeName,
+                        stagedDestPath = stagedPath,
+                    )
                     callback.allow(dest.absolutePath)
-                    runOnMain {
-                        val d = activeDelegate()
-                        if (d != null) {
-                            d.onDownloadEvent(
-                                this@SoodohTabSession,
-                                DownloadEvent.Started(item.id, safeName, item.url, item.totalBytes),
-                            )
-                        } else {
-                            act?.let { Toast.makeText(it, "Downloading $safeName", Toast.LENGTH_SHORT).show() }
-                        }
-                    }
                 }
 
                 override fun onDownloadUpdated(browser: CefriumBrowser, item: CefriumBrowser.DownloadItem) {
-                    val fileName = item.suggestedName?.takeIf { it.isNotBlank() }
-                        ?: item.fullPath?.let { File(it).name }
-                        ?: "download"
-
-                    if (item.isCanceled) {
-                        lastDownloadPercent.remove(item.id)
-                        item.fullPath?.let { stagedDownloads.remove(it) }
-                        runOnMain {
-                            activeDelegate()?.onDownloadEvent(
-                                this@SoodohTabSession,
-                                DownloadEvent.Canceled(item.id, fileName, item.url),
-                            )
-                        }
-                        return
-                    }
-
-                    if (item.isInterrupted) {
-                        lastDownloadPercent.remove(item.id)
-                        item.fullPath?.let { stagedDownloads.remove(it) }
-                        val reason = item.interruption?.name ?: "Interrupted"
-                        runOnMain {
-                            activeDelegate()?.onDownloadEvent(
-                                this@SoodohTabSession,
-                                DownloadEvent.Failed(item.id, fileName, item.url, reason),
-                            )
-                        }
-                        return
-                    }
-
-                    if (!item.isComplete) {
-                        val pct = item.percentComplete.coerceIn(0, 100)
-                        val prevPct = lastDownloadPercent[item.id] ?: -1
-                        if (pct != prevPct && (pct - prevPct >= 5 || pct == 100 || prevPct < 0)) {
-                            lastDownloadPercent[item.id] = pct
-                            runOnMain {
-                                activeDelegate()?.onDownloadEvent(
-                                    this@SoodohTabSession,
-                                    DownloadEvent.Progress(
-                                        id = item.id,
-                                        fileName = fileName,
-                                        url = item.url,
-                                        receivedBytes = item.receivedBytes,
-                                        totalBytes = item.totalBytes,
-                                        percentComplete = pct,
-                                    ),
-                                )
-                            }
-                        }
-                        return
-                    }
-
-                    lastDownloadPercent.remove(item.id)
-                    val act = attachedActivity?.get()
-                    val fullPath = item.fullPath ?: return
-                    val stagedName = stagedDownloads.remove(fullPath)
-
-                    if (stagedName != null && act != null) {
-                        val appCtx = act.applicationContext
-                        SoodohEngine.ioScope.launch {
-                            val published = moveStagedFileToPublicDownloads(appCtx, File(fullPath), stagedName)
-                            runOnMain {
-                                val d = activeDelegate()
-                                if (published != null) {
-                                    if (d != null) {
-                                        d.onDownloadEvent(
-                                            this@SoodohTabSession,
-                                            DownloadEvent.Completed(item.id, stagedName, item.url, published, item.totalBytes),
-                                        )
-                                    } else {
-                                        attachedActivity?.get()?.let {
-                                            Toast.makeText(it, "Downloaded $stagedName", Toast.LENGTH_SHORT).show()
-                                        }
-                                    }
-                                } else {
-                                    d?.onDownloadEvent(
-                                        this@SoodohTabSession,
-                                        DownloadEvent.Failed(item.id, stagedName, item.url, "Could not save to Downloads"),
-                                    )
-                                }
-                            }
-                        }
-                    } else {
-                        act?.applicationContext?.let { ctx ->
-                            MediaScannerConnection.scanFile(ctx, arrayOf(fullPath), null, null)
-                        }
-                        runOnMain {
-                            val d = activeDelegate()
-                            if (d != null) {
-                                d.onDownloadEvent(
-                                    this@SoodohTabSession,
-                                    DownloadEvent.Completed(item.id, fileName, item.url, fullPath, item.totalBytes),
-                                )
-                            } else {
-                                act?.let { Toast.makeText(it, "Downloaded $fileName", Toast.LENGTH_SHORT).show() }
-                            }
-                        }
-                    }
+                    SoodohDownloadManager.onBrowserDownloadUpdated(browser, item)
                 }
             },
         )
@@ -992,6 +1095,92 @@ class SoodohTabSession(
 
     fun exitFullscreen() = runOnMain { browser?.exitFullscreen() }
 
+    fun isAudioMuted(): Boolean = browser?.let { runCatching { it.isAudioMuted }.getOrDefault(false) } ?: false
+
+    fun toggleAudioMute(): Boolean {
+        val b = browser ?: return false
+        val next = !isAudioMuted()
+        runOnMain { runCatching { b.setAudioMuted(next) } }
+        return next
+    }
+
+    fun printPage() = runOnMain {
+        runCatching { browser?.print() }
+    }
+
+    fun savePageAsPdf(suggestedName: String, onDone: (String?) -> Unit) {
+        val b = browser
+        val act = attachedActivity?.get()
+        if (b == null || act == null) {
+            onDone(null)
+            return
+        }
+        val cleanName = sanitizeFileName(
+            suggestedName.ifBlank { "page_${System.currentTimeMillis()}" }.let {
+                if (it.endsWith(".pdf", ignoreCase = true)) it else "$it.pdf"
+            },
+        )
+        val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val targetFile = if ((downloadsDir.exists() || downloadsDir.mkdirs()) && downloadsDir.canWrite()) {
+            uniqueFile(downloadsDir, cleanName)
+        } else {
+            val stageDir = File(act.cacheDir, "dl_stage").apply { mkdirs() }
+            uniqueFile(stageDir, cleanName)
+        }
+        runOnMain {
+            runCatching {
+                b.printToPdf(targetFile.absolutePath) { printedPath, ok ->
+                    if (!ok) {
+                        runOnMain { onDone(null) }
+                        return@printToPdf
+                    }
+                    val actualFile = printedPath?.takeIf { it.isNotBlank() }?.let { File(it) } ?: targetFile
+                    SoodohEngine.ioScope.launch {
+                        val finalPath = if (actualFile.parentFile?.name == "dl_stage") {
+                            moveStagedFileToPublicDownloads(act.applicationContext, actualFile, cleanName)
+                        } else {
+                            MediaScannerConnection.scanFile(
+                                act.applicationContext,
+                                arrayOf(actualFile.absolutePath),
+                                arrayOf("application/pdf"),
+                                null,
+                            )
+                            actualFile.absolutePath
+                        }
+                        runOnMain {
+                            Toast.makeText(
+                                act,
+                                if (finalPath != null) "Saved $cleanName to Downloads" else "Could not save PDF",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            onDone(finalPath)
+                        }
+                    }
+                }
+            }.onFailure {
+                onDone(null)
+            }
+        }
+    }
+
+    fun getNavigationEntries(): List<CefriumBrowser.NavigationEntry> =
+        browser?.let { runCatching { it.navigationEntries }.getOrNull() }.orEmpty()
+
+    fun goBackOrForward(delta: Int) = runOnMain {
+        val b = browser ?: return@runOnMain
+        if (runCatching { b.canGoBackOrForward(delta) }.getOrDefault(false)) {
+            runCatching { b.goBackOrForward(delta) }
+        }
+    }
+
+    fun setSitePermission(
+        origin: String,
+        permission: com.cefrium.CefriumPermission,
+        setting: com.cefrium.CefriumContentSetting,
+    ) = runOnMain {
+        runCatching { browser?.setContentSetting(origin, permission, setting) }
+    }
+
     fun captureThumbnail(onFinish: (Bitmap?) -> Unit) {
         val b = browser
         if (b == null) {
@@ -1046,8 +1235,20 @@ class SoodohTabSession(
     fun applyDesktopMode(enabled: Boolean, reload: Boolean = true) {
         _state.update { it.copy(desktopMode = enabled) }
         runOnMain {
-            browser?.setUserAgentOverride(if (enabled) DESKTOP_USER_AGENT else "")
-            if (reload) browser?.reload()
+            val b = browser ?: return@runOnMain
+            b.setUserAgentOverride(if (enabled) DESKTOP_USER_AGENT else "")
+            if (!reload) return@runOnMain
+            val cur = runCatching { b.url }.getOrNull().orEmpty()
+            val rewritten = when {
+                enabled && cur.contains("://m.") -> cur.replaceFirst("://m.", "://www.")
+                !enabled && cur.contains("://www.youtube.com") -> cur.replaceFirst("://www.youtube.com", "://m.youtube.com")
+                else -> cur
+            }
+            if (rewritten.isNotBlank() && rewritten != cur) {
+                b.loadUrl(rewritten)
+            } else {
+                b.reload()
+            }
         }
     }
 
@@ -1070,6 +1271,7 @@ class SoodohTabSession(
                 }
 
                 override fun onTouchDown() {
+                    touchDownScrollYPx = currentScrollYPx()
                     compositorMovedThisGesture = false
                 }
 
@@ -1083,7 +1285,11 @@ class SoodohTabSession(
                 override fun onScrollOffsetOrExtentChanged(scrollOffsetY: Int, scrollExtentY: Int) {
                     val maxY = maxScrollY()
                     val y = currentScrollY(scrollOffsetY)
-                    if (y > 0) compositorMovedThisGesture = true
+                    // Only treat as real root scroll when the root document actually has room and moved past jitter.
+                    // Prevents Reels / YouTube Shorts / inner-div feeds from suppressing fallback bar tracking.
+                    if (maxY > 48 && kotlin.math.abs(y - touchDownScrollYPx) > 8) {
+                        compositorMovedThisGesture = true
+                    }
                     val active = rootScrollActive || runCatching {
                         manager.isScrollInProgress || manager.hasActiveFlingScroll()
                     }.getOrDefault(false)
@@ -1091,9 +1297,11 @@ class SoodohTabSession(
                 }
 
                 override fun onFlingStartGesture(scrollOffsetY: Int, scrollExtentY: Int, isDirectionUp: Boolean) {
-                    compositorMovedThisGesture = true
                     val maxY = maxScrollY()
                     val y = currentScrollY(scrollOffsetY)
+                    if (maxY > 48 && kotlin.math.abs(y - touchDownScrollYPx) > 8) {
+                        compositorMovedThisGesture = true
+                    }
                     activeDelegate()?.onFlingStarted(this@SoodohTabSession, y, maxY)
                 }
 
@@ -1216,6 +1424,7 @@ class SoodohTabSession(
                 ?: _state.value.url.takeIf { it.isNotBlank() }
             pendingRestore = TabSnapshot(url, bytes)
             lastBackgroundedAtMs = 0L
+            clearDocStartCosmeticScript()
             _state.update { it.copy(url = url ?: it.url, isHibernated = true, isLoading = false) }
             runCatching {
                 b.setPageVisible(false)
@@ -1239,6 +1448,9 @@ class SoodohTabSession(
 
     fun close() {
         runOnMain {
+            openerSession = null
+            attachedActivity = null
+            clearDocStartCosmeticScript()
             cancelPendingThemeExtractions()
             detachScrollObserver()
             runCatching { browser?.close() }
@@ -1269,12 +1481,66 @@ class SoodohTabSession(
             "file",
             "javascript",
             "chrome",
+            "chrome-extension",
             "devtools",
             "view-source",
         )
 
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+
+        private val YOUTUBE_AD_CLEANER_JS = """
+            (function() {
+              if (window.__soodohYtClean) return;
+              window.__soodohYtClean = true;
+              const css = [
+                'ytd-ad-slot-renderer',
+                'ytd-banner-promo-renderer',
+                'ytd-in-feed-ad-layout-renderer',
+                'ytd-promoted-sparkles-web-renderer',
+                'ytd-promoted-video-renderer',
+                'ytd-display-ad-renderer',
+                'ytd-statement-banner-renderer',
+                'ytd-masthead-ad-v3-renderer',
+                'ytd-player-legacy-desktop-watch-ads-renderer',
+                'ytm-promoted-sparkles-web-renderer',
+                'ytm-promoted-video-renderer',
+                'ytm-companion-ad-renderer',
+                'ytm-companion-slot-renderer',
+                'ytm-mealbar-promo-renderer',
+                'ad-slot-renderer',
+                '#player-ads',
+                '#masthead-ad',
+                '.video-ads',
+                '.ytp-ad-module',
+                '.ytp-ad-overlay-container',
+                '.ytp-ad-player-overlay'
+              ].join(',') + '{display:none!important;visibility:hidden!important;height:0!important;min-height:0!important;}';
+              function injectStyle() {
+                if (document.getElementById('soodoh-yt-ad-css')) return;
+                const s = document.createElement('style');
+                s.id = 'soodoh-yt-ad-css';
+                s.textContent = css;
+                (document.head || document.documentElement).appendChild(s);
+              }
+              function skipAdIfPlaying() {
+                const player = document.querySelector('.html5-video-player');
+                if (!player) return;
+                if (player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting')) {
+                  const skipBtn = document.querySelector('.ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern');
+                  if (skipBtn) { try { skipBtn.click(); } catch(_) {} }
+                  const video = player.querySelector('video');
+                  if (video && isFinite(video.duration) && video.duration > 0) {
+                    try { video.muted = true; video.currentTime = video.duration; } catch(_) {}
+                  }
+                }
+              }
+              injectStyle();
+              const obs = new MutationObserver(() => { injectStyle(); skipAdIfPlaying(); });
+              if (document.documentElement) obs.observe(document.documentElement, { childList: true, subtree: true });
+              setInterval(skipAdIfPlaying, 450);
+            })();
+        """.trimIndent()
 
         private fun buildThemeColorJs(appIsDark: Boolean): String = """
             (function() {

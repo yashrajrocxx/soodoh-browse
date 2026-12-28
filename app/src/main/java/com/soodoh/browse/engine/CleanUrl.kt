@@ -47,9 +47,12 @@ fun extractCleanHost(rawUrl: String): String {
 
 fun normalizeNavigableUrl(raw: String): String {
     val trimmed = raw.trim()
+    val internal = com.soodoh.browse.engine.SoodohContentServer.resolveInternalUrl(trimmed)
     return when {
-        trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
-        trimmed.startsWith("soodoh://") -> trimmed
+        internal != null -> internal
+        trimmed.startsWith("http://") ||
+            trimmed.startsWith("https://") ||
+            trimmed.startsWith("chrome-extension://", ignoreCase = true) -> trimmed
         else -> "https://$trimmed"
     }
 }
@@ -57,7 +60,11 @@ fun normalizeNavigableUrl(raw: String): String {
 fun isLikelyUrl(input: String): Boolean {
     val t = input.trim()
     if (t.isEmpty() || t.contains(" ")) return false
-    if (t.startsWith("http://") || t.startsWith("https://")) return true
+    if (t.startsWith("http://") ||
+        t.startsWith("https://") ||
+        t.startsWith("soodoh://", ignoreCase = true) ||
+        t.startsWith("chrome-extension://", ignoreCase = true)
+    ) return true
     return t.contains(".") && t.length >= 4 && !t.startsWith(".") && !t.endsWith(".")
 }
 

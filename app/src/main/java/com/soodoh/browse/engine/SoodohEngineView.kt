@@ -141,6 +141,7 @@ class SoodohEngineView @JvmOverloads constructor(
                 MotionEvent.ACTION_DOWN -> {
                     pointerDownNow = true
                     session.ensureScrollObserver()
+                    session.touchDownScrollYPx = session.currentScrollYPx()
                     session.compositorMovedThisGesture = false
                     releaseVelocityTracker()
                     velocityTracker = VelocityTracker.obtain().also { it.addMovement(ev) }

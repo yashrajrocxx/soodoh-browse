@@ -79,6 +79,7 @@ import com.cefrium.CefriumPermissionRequest
 import com.cefrium.CefriumSslError
 import com.soodoh.browse.customtabs.CustomTabSessionRegistry
 import com.soodoh.browse.engine.DownloadStatus
+import com.soodoh.browse.engine.SitePermissionHelper
 import com.soodoh.browse.engine.SoodohDownloadManager
 import com.soodoh.browse.engine.SoodohEngine
 import com.soodoh.browse.engine.SoodohEngineView
@@ -89,9 +90,9 @@ import com.soodoh.browse.engine.extractCleanHost
 import com.soodoh.browse.engine.formatDownloadSpeed
 import com.soodoh.browse.engine.stripTrackingParams
 import com.soodoh.browse.ui.components.ContextMenuSheet
-import com.soodoh.browse.ui.components.DownloadBannerUi
-import com.soodoh.browse.ui.components.DownloadStatusBanner
 import com.soodoh.browse.ui.components.JsDialogModal
+import com.soodoh.browse.ui.components.soodoh.DownloadFlyIntoBarEffect
+import com.soodoh.browse.ui.components.soodoh.DownloadProgressRingIcon
 import com.soodoh.browse.ui.components.PendingContextMenuUi
 import com.soodoh.browse.ui.components.PendingJsDialogUi
 import com.soodoh.browse.ui.components.PendingPermissionUi
@@ -135,30 +136,26 @@ class LinkViewerActivity : ComponentActivity() {
     private var partialResizable by mutableStateOf(true)
     private var lastNavLoading by mutableStateOf(false)
 
-    private val bannerListener: (com.soodoh.browse.engine.ManagedDownload) -> Unit = { dl ->
-        downloadBanner = when (dl.status) {
-            DownloadStatus.CONNECTING ->
-                DownloadBannerUi(dl.id.hashCode(), dl.fileName, "Connecting...")
-            DownloadStatus.DOWNLOADING ->
-                DownloadBannerUi(
-                    dl.id.hashCode(),
-                    dl.fileName,
-                    "${(dl.progress * 100).toInt()}% - ${formatDownloadSpeed(dl.speedBytesPerSec)}",
-                )
-            DownloadStatus.COMPLETED ->
-                DownloadBannerUi(dl.id.hashCode(), dl.fileName, "Saved to Downloads", isComplete = true)
-            DownloadStatus.FAILED ->
-                DownloadBannerUi(dl.id.hashCode(), dl.fileName, dl.errorMessage.ifBlank { "Download failed" }, isError = true)
-            else -> downloadBanner
-        }
-    }
-
     private var themeColorArgb by mutableStateOf<Int?>(null)
     private var pendingPermission by mutableStateOf<PendingPermissionUi?>(null)
+    private var pendingOsPermissionRequest: CefriumPermissionRequest? = null
     private var pendingJsDialog by mutableStateOf<PendingJsDialogUi?>(null)
     private var pendingSslError by mutableStateOf<PendingSslErrorUi?>(null)
     private var pendingContextMenu by mutableStateOf<PendingContextMenuUi?>(null)
-    private var downloadBanner by mutableStateOf<DownloadBannerUi?>(null)
+
+    private val sitePermissionsLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions(),
+    ) { results ->
+        val req = pendingOsPermissionRequest
+        pendingOsPermissionRequest = null
+        if (req != null) {
+            if (SitePermissionHelper.shouldGrantAfterResult(this, req, results)) {
+                req.grant()
+            } else {
+                req.deny()
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
@@ -176,7 +173,6 @@ class LinkViewerActivity : ComponentActivity() {
         parseCustomTabsExtras(intent)
 
         SoodohDownloadManager.init(applicationContext)
-        SoodohDownloadManager.onBannerEvent = bannerListener
 
         session = SoodohEngine.createSession(
             private = false,
@@ -274,16 +270,6 @@ class LinkViewerActivity : ComponentActivity() {
                 null -> ThemePreference.SYSTEM
             }
 
-            LaunchedEffect(downloadBanner) {
-                val current = downloadBanner ?: return@LaunchedEffect
-                if (current.isComplete || current.isError) {
-                    delay(3200L)
-                    if (downloadBanner?.id == current.id && downloadBanner?.statusText == current.statusText) {
-                        downloadBanner = null
-                    }
-                }
-            }
-
             SoodohTheme(preference = themePref) {
                 CustomTabRoot(
                     session = session,
@@ -322,8 +308,21 @@ class LinkViewerActivity : ComponentActivity() {
                     },
                     pendingPermission = pendingPermission,
                     onPermissionDecision = { allow ->
-                        pendingPermission?.request?.let { if (allow) it.grant() else it.deny() }
+                        val req = pendingPermission?.request
                         pendingPermission = null
+                        if (req != null) {
+                            if (!allow) {
+                                req.deny()
+                            } else {
+                                val missing = SitePermissionHelper.missingPermissions(this@LinkViewerActivity, req)
+                                if (missing.isEmpty()) {
+                                    req.grant()
+                                } else {
+                                    pendingOsPermissionRequest = req
+                                    sitePermissionsLauncher.launch(missing)
+                                }
+                            }
+                        }
                     },
                     pendingJsDialog = pendingJsDialog,
                     onJsDialogDecision = { ok, text ->
@@ -340,8 +339,6 @@ class LinkViewerActivity : ComponentActivity() {
                         pendingContextMenu?.menu?.cancel()
                         pendingContextMenu = null
                     },
-                    downloadBanner = downloadBanner,
-                    onDismissDownloadBanner = { downloadBanner = null },
                 )
             }
         }
@@ -403,15 +400,11 @@ class LinkViewerActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        SoodohDownloadManager.onBannerEvent = bannerListener
         CustomTabSessionRegistry.notifyTabShown(customTabToken)
         if (::session.isInitialized) session.onResume()
     }
 
     override fun onPause() {
-        if (SoodohDownloadManager.onBannerEvent === bannerListener) {
-            SoodohDownloadManager.onBannerEvent = null
-        }
         CustomTabSessionRegistry.notifyTabHidden(customTabToken)
         // Keep Chromium SurfaceView alive behind translucent system sheets (Share Sheet, choosers).
         super.onPause()
@@ -452,10 +445,35 @@ private fun CustomTabRoot(
     onSslDecision: (Boolean) -> Unit,
     pendingContextMenu: PendingContextMenuUi?,
     onDismissContextMenu: () -> Unit,
-    downloadBanner: DownloadBannerUi?,
-    onDismissDownloadBanner: () -> Unit,
 ) {
     val tabState by session.state.collectAsStateWithLifecycle()
+    val managedDownloads by SoodohDownloadManager.downloads.collectAsStateWithLifecycle()
+    val activeDownloads = remember(managedDownloads) { managedDownloads.filter { it.isActive } }
+    val hasActiveDownload = activeDownloads.isNotEmpty()
+    val aggregateDlProgress = remember(activeDownloads) {
+        if (activeDownloads.isEmpty()) 0f
+        else activeDownloads.map { it.progress }.average().toFloat().coerceIn(0f, 1f)
+    }
+    var seenDlIds by remember { mutableStateOf(managedDownloads.map { it.id }.toSet()) }
+    var dlFlyNonce by remember { mutableStateOf(0) }
+    var dlCompleteFlash by remember { mutableStateOf(false) }
+    var prevActiveCount by remember { mutableStateOf(activeDownloads.size) }
+    LaunchedEffect(managedDownloads) {
+        val currentIds = managedDownloads.map { it.id }.toSet()
+        val addedActive = managedDownloads.any { it.isActive && it.id !in seenDlIds }
+        if (addedActive) dlFlyNonce++
+        if (prevActiveCount > 0 && activeDownloads.isEmpty() && managedDownloads.firstOrNull()?.status == DownloadStatus.COMPLETED) {
+            dlCompleteFlash = true
+        }
+        prevActiveCount = activeDownloads.size
+        seenDlIds = currentIds
+    }
+    LaunchedEffect(dlCompleteFlash) {
+        if (dlCompleteFlash) {
+            delay(2800L)
+            dlCompleteFlash = false
+        }
+    }
     val colors = Soodoh.colors
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -695,6 +713,14 @@ private fun CustomTabRoot(
                         }
                     }
 
+                    if (hasActiveDownload || dlCompleteFlash) {
+                        DownloadProgressRingIcon(
+                            progress = aggregateDlProgress,
+                            isComplete = dlCompleteFlash && !hasActiveDownload,
+                            onClick = onOpenDownloads,
+                        )
+                    }
+
                     TactileIconButton(
                         icon = PixelIcons.ExternalLink,
                         contentDescription = "Open in soodoh-browse",
@@ -878,17 +904,12 @@ private fun CustomTabRoot(
             }
         }
 
-        DownloadStatusBanner(
-            banner = downloadBanner,
-            onOpenDownloads = {
-                onDismissDownloadBanner()
-                onOpenDownloads()
-            },
-            onDismiss = onDismissDownloadBanner,
+        DownloadFlyIntoBarEffect(
+            triggerNonce = dlFlyNonce,
             modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(bottom = 16.dp),
+                .align(Alignment.TopEnd)
+                .statusBarsPadding()
+                .padding(top = 60.dp, end = 64.dp),
         )
 
         PermissionRequestDialog(

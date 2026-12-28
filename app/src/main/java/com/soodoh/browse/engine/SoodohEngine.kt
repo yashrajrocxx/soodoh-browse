@@ -108,6 +108,10 @@ object SoodohEngine {
     private var adRulesRequested = false
 
     @Volatile
+    var activeAcceptLanguages: String = "en-US,en"
+        private set
+
+    @Volatile
     private var stagedCleanupScheduled = false
 
     @Volatile
@@ -124,6 +128,7 @@ object SoodohEngine {
         config = engineConfig
         FaviconCache.init(appCtx)
         SoodohPreferences.init(appCtx)
+        SoodohContentServer.init(appCtx)
         SoodohDownloadManager.init(appCtx)
         AdBlockFilterManager.init(appCtx)
         applyPreInitFlags(engineConfig)
@@ -211,11 +216,17 @@ object SoodohEngine {
             synchronized(this) {
                 if (!postInitConfigured) {
                     runCatching { Cefrium.setSecureDns(cfg.secureDnsMode, cfg.secureDnsTemplate) }
+                    val acceptLangs = buildSystemAcceptLanguages(appCtx)
+                    activeAcceptLanguages = acceptLangs
                     runCatching {
                         val defaultProfile = CefriumProfile.getDefault()
                         defaultProfile.setWebRtcIpHandlingPolicy(cfg.webRtcIpPolicy)
-                        defaultProfile.setResourceInterceptor(resourceInterceptor)
+                        defaultProfile.setAcceptLanguages(acceptLangs)
+                        defaultProfile.setAdBlockExceptions(SoodohPreferences.shieldDisabledHosts.value)
+                        defaultProfile.registerContentServer(SoodohContentServer.ORIGIN, SoodohContentServer)
                     }
+                    SoodohDownloadManager.attachProfileObserverIfReady()
+                    ExtensionsManager.refresh()
                     postInitConfigured = true
                 }
             }
@@ -282,13 +293,49 @@ object SoodohEngine {
                 if (!incognitoConfigured) {
                     runCatching {
                         profile.setWebRtcIpHandlingPolicy(config.webRtcIpPolicy)
-                        profile.setResourceInterceptor(resourceInterceptor)
+                        profile.setAcceptLanguages(activeAcceptLanguages)
+                        profile.registerContentServer(SoodohContentServer.ORIGIN, SoodohContentServer)
                     }
                     incognitoConfigured = true
                 }
             }
         }
         return profile
+    }
+
+    /**
+     * Builds a Chromium-compatible `Accept-Language` header list from Android's system locales
+     * (e.g. `en-US,en,hi-IN,hi`) matching Cefrium's strict BCP-47 tag format.
+     */
+    fun buildSystemAcceptLanguages(context: Context): String {
+        val locales = context.resources.configuration.locales
+        val tagRegex = Regex("^[A-Za-z]{1,8}(-[A-Za-z0-9]{1,8})*$")
+        val tags = LinkedHashSet<String>()
+        for (i in 0 until locales.size()) {
+            val loc = locales.get(i) ?: continue
+            val rawTag = loc.toLanguageTag().replace('_', '-')
+            if (tagRegex.matches(rawTag)) {
+                tags.add(rawTag)
+            }
+            val langOnly = loc.language
+            if (!langOnly.isNullOrBlank() && tagRegex.matches(langOnly)) {
+                tags.add(langOnly)
+            }
+        }
+        if (tags.isEmpty()) return "en-US,en"
+        return tags.joinToString(",")
+    }
+
+    /** Re-syncs `Accept-Language` on live profiles when the user changes Android system language. */
+    fun syncAcceptLanguages(context: Context) {
+        val next = buildSystemAcceptLanguages(context.applicationContext)
+        if (next == activeAcceptLanguages && Cefrium.isInitialized()) return
+        activeAcceptLanguages = next
+        if (!Cefrium.isInitialized()) return
+        runCatching { CefriumProfile.getDefault().setAcceptLanguages(next) }
+        if (incognitoConfigured) {
+            runCatching { CefriumProfile.incognito().setAcceptLanguages(next) }
+        }
     }
 
     fun preconnect(url: String) {
@@ -378,14 +425,46 @@ object SoodohEngine {
         scheduleIdleHibernationSweep()
     }
 
+    /** Collects all live opener sessions that must stay alive so window.opener / OAuth popups never break. */
+    private fun protectedSessions(keep: SoodohTabSession?): Set<SoodohTabSession> {
+        val protected = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<SoodohTabSession, Boolean>())
+        if (keep != null) protected.add(keep)
+        val snapshot = synchronized(liveSessions) { liveSessions.toList() }
+        // Protect openers of any live popup (and recursively if a popup opened another popup).
+        var changed = true
+        while (changed) {
+            changed = false
+            snapshot.forEach { s ->
+                if (!s.hasLiveBrowser()) return@forEach
+                val opener = s.openerSession?.get() ?: return@forEach
+                if (opener.hasLiveBrowser() && protected.add(opener)) {
+                    changed = true
+                }
+            }
+        }
+        return protected
+    }
+
     internal fun evictIfNeeded(keep: SoodohTabSession) {
         val limit = config.maxLiveBrowsers.coerceAtLeast(1)
+        val protected = protectedSessions(keep)
         val toHibernate = mutableListOf<SoodohTabSession>()
         synchronized(lruBrowsers) {
             lruBrowsers.removeAll { it.get() == null || !it.get()!!.hasLiveBrowser() }
-            while (lruBrowsers.size >= limit) {
-                val oldest = lruBrowsers.removeFirst().get() ?: continue
-                if (oldest !== keep) toHibernate.add(oldest)
+            var remainingLive = lruBrowsers.size
+            val it = lruBrowsers.iterator()
+            while (it.hasNext() && remainingLive >= limit) {
+                val candidate = it.next().get()
+                if (candidate == null || !candidate.hasLiveBrowser()) {
+                    it.remove()
+                    remainingLive--
+                    continue
+                }
+                if (candidate !in protected) {
+                    toHibernate.add(candidate)
+                    it.remove()
+                    remainingLive--
+                }
             }
         }
         if (toHibernate.isNotEmpty()) {
@@ -427,6 +506,7 @@ object SoodohEngine {
     fun hibernateIdleTabs() {
         val timeoutMs = SoodohPreferences.tabHibernationTimeout.value.durationMs
         val keep = activeSession?.get()
+        val protected = protectedSessions(keep)
         val now = SystemClock.elapsedRealtime()
         val toHibernate = mutableListOf<SoodohTabSession>()
 
@@ -436,7 +516,7 @@ object SoodohEngine {
                 val s = it.next().get()
                 if (s == null || !s.hasLiveBrowser()) {
                     it.remove()
-                } else if (s !== keep && s.lastBackgroundedAtMs > 0L && (now - s.lastBackgroundedAtMs) >= timeoutMs) {
+                } else if (s !in protected && s.lastBackgroundedAtMs > 0L && (now - s.lastBackgroundedAtMs) >= timeoutMs) {
                     toHibernate.add(s)
                     it.remove()
                 }
@@ -461,6 +541,7 @@ object SoodohEngine {
         if (!isPressure) return
 
         val keep = activeSession?.get()
+        val protected = protectedSessions(keep)
         val toHibernate = mutableListOf<SoodohTabSession>()
         synchronized(lruBrowsers) {
             val it = lruBrowsers.iterator()
@@ -468,7 +549,7 @@ object SoodohEngine {
                 val s = it.next().get()
                 if (s == null || !s.hasLiveBrowser()) {
                     it.remove()
-                } else if (s !== keep) {
+                } else if (s !in protected) {
                     toHibernate.add(s)
                     it.remove()
                 }
@@ -486,6 +567,13 @@ object SoodohEngine {
     fun reapIdleRenderers() {
         if (!Cefrium.isInitialized()) return
         runCatching { CefriumBrowser.reapUnusedRenderers() }
+    }
+
+    fun syncAdBlockExceptions(hosts: Set<String>) {
+        if (!Cefrium.isInitialized()) return
+        runCatching {
+            CefriumProfile.getDefault().setAdBlockExceptions(hosts)
+        }
     }
 
     fun applyGlobalAdBlock(enabled: Boolean, context: Context? = null) {
@@ -530,10 +618,42 @@ object SoodohEngine {
         if (!SoodohPreferences.blockThirdPartyCookies.value) return true
         // Empty site-for-cookies indicates a cross-site nested frame (third-party request).
         if (firstPartyUrl.isEmpty()) return false
+        if (hasSameHostFastPath(url, firstPartyUrl)) return true
         val reqSite = registrableSite(url)
         val topSite = registrableSite(firstPartyUrl)
         if (reqSite.isEmpty() || topSite.isEmpty()) return true
         return reqSite == topSite
+    }
+
+    /** Zero-allocation ASCII case-insensitive host equality check before full eTLD+1 parsing. */
+    private fun hasSameHostFastPath(a: String, b: String): Boolean {
+        val aScheme = a.indexOf("://")
+        val bScheme = b.indexOf("://")
+        if (aScheme < 0 || bScheme < 0) return false
+        val aStart = aScheme + 3
+        val bStart = bScheme + 3
+        var aEnd = a.length
+        for (i in aStart until a.length) {
+            val c = a[i]
+            if (c == '/' || c == '?' || c == '#' || c == ':') {
+                aEnd = i
+                break
+            }
+        }
+        var bEnd = b.length
+        for (i in bStart until b.length) {
+            val c = b[i]
+            if (c == '/' || c == '?' || c == '#' || c == ':') {
+                bEnd = i
+                break
+            }
+        }
+        val aLen = aEnd - aStart
+        if (aLen <= 0 || aLen != (bEnd - bStart)) return false
+        for (i in 0 until aLen) {
+            if (!a[aStart + i].equals(b[bStart + i], ignoreCase = true)) return false
+        }
+        return true
     }
 
     /** Fast allocation-light eTLD+1 approximation for third-party cookie gating on network thread. */

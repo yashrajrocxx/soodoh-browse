@@ -143,6 +143,10 @@ object AdBlockFilterManager : SoodohAdBlocker {
     )
     private val pendingPersistBlocked = AtomicBoolean(false)
 
+    /** Single-entry per-thread handoff from shouldBlock() to maybeRewriteRequest() to avoid duplicate Rust JNI calls. */
+    private class CachedCheck(val url: String, val rewrittenUrl: String?)
+    private val lastThreadCheck = ThreadLocal<CachedCheck?>()
+
     private val _lists = MutableStateFlow(DEFAULT_LISTS)
     val lists: StateFlow<List<AdBlockFilterList>> = _lists.asStateFlow()
 
@@ -230,7 +234,8 @@ object AdBlockFilterManager : SoodohAdBlocker {
     override fun shouldBlock(request: CefriumBrowser.ResourceRequest): Boolean {
         // NOTE: In Cefrium, `request.isMainFrame` is true for EVERY subresource initiated by
         // the top-level frame (scripts, images, XHR, etc.). Only skip actual document navigations.
-        if (request.getType() == CefriumResourceType.MAIN_FRAME) return false
+        val type = request.getType()
+        if (type == CefriumResourceType.MAIN_FRAME) return false
         val url = request.url
         if (url.isEmpty() || url.startsWith("data:") || url.startsWith("blob:") || url.startsWith("about:")) {
             return false
@@ -243,16 +248,26 @@ object AdBlockFilterManager : SoodohAdBlocker {
         }
 
         val sourceUrl = request.documentUrl.ifEmpty { request.topLevelUrl }
-        val reqType = mapResourceType(request.getType())
+        if (SoodohPreferences.isShieldDisabledForHost(sourceUrl)) return false
+        val reqType = mapResourceType(type)
         val decision = RustAdBlockNative.checkNetwork(
             url = url,
             sourceUrl = sourceUrl,
             requestType = reqType,
-            method = request.method.lowercase(),
+            method = fastMethodLower(request.method),
         )
         if (decision == "B") {
+            lastThreadCheck.set(null)
             recordBlocked()
             return true
+        }
+        val rewritten = if (decision != null && decision.startsWith("R:") && decision.length > 2) {
+            decision.substring(2)
+        } else {
+            null
+        }
+        if (url.indexOf('?') >= 0) {
+            lastThreadCheck.set(CachedCheck(url, rewritten))
         }
         return false
     }
@@ -260,6 +275,7 @@ object AdBlockFilterManager : SoodohAdBlocker {
     /** Releases cached per-host cosmetic payloads under system memory pressure. */
     fun trimMemory() {
         cosmeticCache.clear()
+        lastThreadCheck.remove()
     }
 
     /** Optional `$removeparam` rewrite applied synchronously on Chromium's network thread. */
@@ -276,14 +292,27 @@ object AdBlockFilterManager : SoodohAdBlocker {
         }
         val url = request.url
         if (!url.startsWith("http://") && !url.startsWith("https://")) return null
-        if (!url.contains('?')) return null
+        if (url.indexOf('?') < 0) return null
+
+        val cached = lastThreadCheck.get()
+        if (cached != null && cached.url == url) {
+            lastThreadCheck.set(null)
+            val rewritten = cached.rewrittenUrl ?: return null
+            if (rewritten != url) {
+                recordBlocked()
+                return CefriumRequestChange().redirectTo(rewritten)
+            }
+            return null
+        }
+
         val sourceUrl = request.documentUrl.ifEmpty { request.topLevelUrl }
+        if (SoodohPreferences.isShieldDisabledForHost(sourceUrl)) return null
         val reqType = mapResourceType(type)
         val decision = RustAdBlockNative.checkNetwork(
             url = url,
             sourceUrl = sourceUrl,
             requestType = reqType,
-            method = request.method.lowercase(),
+            method = fastMethodLower(request.method),
         ) ?: return null
         if (decision.startsWith("R:") && decision.length > 2) {
             val rewritten = decision.substring(2)
@@ -293,6 +322,17 @@ object AdBlockFilterManager : SoodohAdBlocker {
             }
         }
         return null
+    }
+
+    private fun fastMethodLower(method: String): String = when (method) {
+        "GET", "get" -> "get"
+        "POST", "post" -> "post"
+        "HEAD", "head" -> "head"
+        "OPTIONS", "options" -> "options"
+        "PUT", "put" -> "put"
+        "DELETE", "delete" -> "delete"
+        "PATCH", "patch" -> "patch"
+        else -> method.lowercase()
     }
 
     /**
@@ -306,7 +346,7 @@ object AdBlockFilterManager : SoodohAdBlocker {
         if (!RustAdBlockNative.isReady()) return null
 
         val host = extractCleanHost(url)
-        if (host.isEmpty()) return null
+        if (host.isEmpty() || SoodohPreferences.isShieldDisabledForHost(host)) return null
         val payload = cosmeticCache[host] ?: run {
             val parsed = parseCosmeticJson(RustAdBlockNative.urlCosmeticResources(url)) ?: return null
             cosmeticCache[host] = parsed

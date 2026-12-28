@@ -194,6 +194,10 @@ fun AboutScreen(
                         AboutInfoRow("Active renderers", "${diag.activeRenderers}")
                         AboutDivider()
                         AboutInfoRow("Render frames", "${diag.totalRenderFrames}")
+                        AboutDivider()
+                        AboutInfoRow("Accept-Language", SoodohEngine.activeAcceptLanguages)
+                        AboutDivider()
+                        AboutInfoRow("Internal server", "soodoh://info")
                     }
                 }
 

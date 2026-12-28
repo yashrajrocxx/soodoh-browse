@@ -107,8 +107,8 @@ class CefriumTabPool {
     var onFullscreenChanged: ((tabId: String, fullscreen: Boolean) -> Unit)? = null
     var onCreateWindow: ((targetUrl: String, isPrivate: Boolean) -> Unit)? = null
     /** Called when a real popup browser should be adopted directly by a new tab ID. Returns new tab ID or null. */
-    var onAdoptPopupTab: ((targetUrl: String, isPrivate: Boolean) -> String?)? = null
-    /** Called when an adopted popup calls window.close(). */
+    var onAdoptPopupTab: ((targetUrl: String, isPrivate: Boolean, parentTabId: String) -> String?)? = null
+    /** Called when an adopted popup calls window.close(). Receives the closing popup's tab ID. */
     var onClosePopupTab: ((tabId: String) -> Unit)? = null
     var onPermissionRequest: ((tabId: String, request: CefriumPermissionRequest) -> Unit)? = null
     var onPermissionRequestCanceled: ((tabId: String, request: CefriumPermissionRequest) -> Unit)? = null
@@ -204,10 +204,15 @@ class CefriumTabPool {
                 userGesture: Boolean,
             ): Boolean {
                 val adopt = this@CefriumTabPool.onAdoptPopupTab ?: return false
-                val newTabId = adopt(targetUrl, session.isPrivate) ?: return false
+                val newTabId = adopt(targetUrl, session.isPrivate, tabId) ?: return false
                 val newSession = SoodohEngine.createSession(private = session.isPrivate)
                 attachSessionDelegate(newTabId, newSession)
-                newSession.adoptPopupBrowser(popupBrowser, targetUrl, session.attachedActivityOrNull())
+                newSession.adoptPopupBrowser(
+                    popup = popupBrowser,
+                    initialUrl = targetUrl,
+                    activity = session.attachedActivityOrNull(),
+                    opener = session,
+                )
                 sessions[newTabId] = newSession
                 lastLoadedVersion[newTabId] = 1 to 0
                 lastDesktopState[newTabId] = false
@@ -225,8 +230,13 @@ class CefriumTabPool {
                 return true
             }
 
-            override fun onCloseWindow(session: SoodohTabSession) {
-                this@CefriumTabPool.onClosePopupTab?.invoke(tabId)
+            override fun onCloseWindow(session: SoodohTabSession, popupBrowser: CefriumBrowser) {
+                // Match the EXACT closing popup browser instance, never the opener tab (`tabId`).
+                val popupTabId = sessions.entries.firstOrNull { it.value.browser === popupBrowser }?.key
+                if (popupTabId != null && popupTabId != tabId) {
+                    sessions[popupTabId]?.openerSession = null
+                    this@CefriumTabPool.onClosePopupTab?.invoke(popupTabId)
+                }
             }
 
             override fun onDownloadEvent(session: SoodohTabSession, event: DownloadEvent) {
@@ -304,6 +314,9 @@ class CefriumTabPool {
 
     fun syncLoadIfNeeded(session: SoodohTabSession, tab: UiTabState) {
         if (tab.isNewTab) return
+        if (session.state.value.desktopMode != tab.isDesktopMode) {
+            session.applyDesktopMode(tab.isDesktopMode, reload = false)
+        }
         val version = tab.navVersion to tab.reloadNonce
         val prev = lastLoadedVersion[tab.id]
         when {
@@ -361,6 +374,34 @@ class CefriumTabPool {
 
     fun exitFullscreen(tabId: String) {
         sessions[tabId]?.exitFullscreen()
+    }
+
+    fun setDesktopMode(tabId: String, enabled: Boolean, reload: Boolean = true) {
+        sessions[tabId]?.applyDesktopMode(enabled, reload)
+    }
+
+    fun isAudioMuted(tabId: String): Boolean = sessions[tabId]?.isAudioMuted() == true
+
+    fun toggleAudioMute(tabId: String): Boolean = sessions[tabId]?.toggleAudioMute() == true
+
+    fun printPage(tabId: String) {
+        sessions[tabId]?.printPage()
+    }
+
+    fun savePageAsPdf(tabId: String, fileName: String, onDone: (String?) -> Unit) {
+        val s = sessions[tabId]
+        if (s == null) {
+            onDone(null)
+            return
+        }
+        s.savePageAsPdf(fileName, onDone)
+    }
+
+    fun getNavigationEntries(tabId: String): List<CefriumBrowser.NavigationEntry> =
+        sessions[tabId]?.getNavigationEntries().orEmpty()
+
+    fun goBackOrForward(tabId: String, delta: Int) {
+        sessions[tabId]?.goBackOrForward(delta)
     }
 
     fun onResume(tabId: String?) {

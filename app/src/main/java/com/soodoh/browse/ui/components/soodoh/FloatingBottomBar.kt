@@ -13,6 +13,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -29,9 +30,12 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -45,6 +49,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -99,6 +105,11 @@ fun FloatingBottomBar(
     onMoreClick: () -> Unit,
     domainOrUrl: String = centerLabel,
     folderPageLabel: String? = null,
+    pageIndex: Int = 0,
+    downloadActive: Boolean = false,
+    downloadProgress: Float = 0f,
+    downloadCompleteFlash: Boolean = false,
+    onDownloadClick: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = Soodoh.colors
@@ -116,6 +127,18 @@ fun FloatingBottomBar(
     var rawDragX by remember { mutableFloatStateOf(0f) }
     var armedDir by remember { mutableIntStateOf(0) } // -1 right, +1 left, 0 neutral
     var lastSwipeDir by remember { mutableIntStateOf(1) }
+    var prevPageIndex by remember { mutableIntStateOf(pageIndex) }
+    val computedDir = when {
+        pageIndex > prevPageIndex -> 1
+        pageIndex < prevPageIndex -> -1
+        else -> lastSwipeDir
+    }
+    SideEffect {
+        if (pageIndex != prevPageIndex) {
+            lastSwipeDir = if (pageIndex > prevPageIndex) 1 else -1
+            prevPageIndex = pageIndex
+        }
+    }
 
     val settleSpring = remember {
         spring<Float>(dampingRatio = 0.88f, stiffness = 560f)
@@ -357,61 +380,61 @@ fun FloatingBottomBar(
                             .clipToBounds(),
                         contentAlignment = Alignment.Center,
                     ) {
-                        AnimatedContent(
-                            targetState = Triple(cleanDisplayLabel, domainOrUrl, folderPageLabel),
-                            transitionSpec = {
-                                val dir = if (lastSwipeDir >= 0) 1 else -1
-                                (fadeIn(tween(180, easing = SoodohMotion.SheetEasing)) +
-                                    slideInHorizontally(
-                                        spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 520f),
-                                    ) { w -> dir * (w / 3) })
-                                    .togetherWith(
-                                        fadeOut(tween(120, easing = SoodohMotion.SheetEasing)) +
-                                            slideOutHorizontally(tween(150, easing = SoodohMotion.SheetEasing)) { w -> -dir * (w / 3) },
-                                    )
-                            },
-                            label = "bar3_center_swap",
+                        Row(
                             modifier = Modifier.fillMaxSize(),
-                        ) { (label, siteUrl, pageText) ->
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = if (isNewTab && folderPageLabel != null) {
+                                Arrangement.SpaceBetween
+                            } else {
+                                Arrangement.Center
+                            },
+                        ) {
                             Row(
-                                modifier = Modifier.fillMaxSize(),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = if (isNewTab && pageText != null) {
-                                    Arrangement.SpaceBetween
-                                } else {
-                                    Arrangement.Center
-                                },
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.weight(1f, fill = false),
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    modifier = Modifier.weight(1f, fill = false),
-                                ) {
-                                    if (!isNewTab) {
-                                        if (isPrivate) {
-                                            SoodohIcon(
-                                                imageVector = PixelIcons.Shield,
-                                                contentDescription = null,
-                                                tint = colors.textSubtle,
-                                                modifier = Modifier.size(13.dp),
-                                            )
-                                        } else {
-                                            SiteFavicon(
-                                                domainOrUrl = siteUrl,
-                                                fallbackLabel = fallbackChar,
-                                                size = 16.dp,
-                                                cornerRadius = 4.dp,
-                                            )
-                                        }
-                                    } else if (pageText != null) {
+                                // Keep leading icon anchored cleanly in place (never slides clumsily across pill)
+                                if (!isNewTab) {
+                                    if (isPrivate) {
                                         SoodohIcon(
-                                            imageVector = PixelIcons.Search,
+                                            imageVector = PixelIcons.Shield,
                                             contentDescription = null,
-                                            tint = colors.textMuted,
-                                            modifier = Modifier.size(12.dp),
+                                            tint = colors.textSubtle,
+                                            modifier = Modifier.size(13.dp),
+                                        )
+                                    } else {
+                                        SiteFavicon(
+                                            domainOrUrl = domainOrUrl,
+                                            fallbackLabel = fallbackChar,
+                                            size = 16.dp,
+                                            cornerRadius = 4.dp,
                                         )
                                     }
+                                } else if (folderPageLabel != null) {
+                                    SoodohIcon(
+                                        imageVector = PixelIcons.Search,
+                                        contentDescription = null,
+                                        tint = colors.textMuted,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                }
 
+                                // Animate ONLY the label text cleanly along the real swipe/pager direction
+                                AnimatedContent(
+                                    targetState = cleanDisplayLabel,
+                                    transitionSpec = {
+                                        val dir = if (computedDir >= 0) 1 else -1
+                                        val travelPx = with(density) { 12.dp.toPx().toInt() }
+                                        (fadeIn(tween(170, easing = SoodohMotion.SheetEasing)) +
+                                            slideInHorizontally(tween(190, easing = SoodohMotion.SheetEasing)) { dir * travelPx })
+                                            .togetherWith(
+                                                fadeOut(tween(110, easing = SoodohMotion.SheetEasing)) +
+                                                    slideOutHorizontally(tween(130, easing = SoodohMotion.SheetEasing)) { -dir * travelPx },
+                                            )
+                                    },
+                                    label = "bar3_label_swap",
+                                ) { label ->
                                     BasicText(
                                         text = label,
                                         style = SoodohType.Label.copy(
@@ -423,18 +446,33 @@ fun FloatingBottomBar(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-
-                                    if (!isNewTab && !isSecure && !isPrivate) {
-                                        SoodohIcon(
-                                            imageVector = PixelIcons.Globe,
-                                            contentDescription = null,
-                                            tint = colors.textMuted,
-                                            modifier = Modifier.size(11.dp),
-                                        )
-                                    }
                                 }
 
-                                if (isNewTab && pageText != null) {
+                                if (!isNewTab && !isSecure && !isPrivate) {
+                                    SoodohIcon(
+                                        imageVector = PixelIcons.Globe,
+                                        contentDescription = null,
+                                        tint = colors.textMuted,
+                                        modifier = Modifier.size(11.dp),
+                                    )
+                                }
+                            }
+
+                            if (downloadActive || downloadCompleteFlash) {
+                                DownloadProgressRingIcon(
+                                    progress = if (downloadCompleteFlash && !downloadActive) 1f else downloadProgress,
+                                    isComplete = downloadCompleteFlash && !downloadActive,
+                                    onClick = onDownloadClick,
+                                    modifier = Modifier.padding(start = 6.dp),
+                                )
+                            } else if (isNewTab && folderPageLabel != null) {
+                                AnimatedContent(
+                                    targetState = folderPageLabel,
+                                    transitionSpec = {
+                                        fadeIn(tween(140)) togetherWith fadeOut(tween(90))
+                                    },
+                                    label = "bar3_page_num",
+                                ) { pageText ->
                                     BasicText(
                                         text = pageText,
                                         style = SoodohType.Tabular.copy(
@@ -538,5 +576,134 @@ private fun FloatingSideButton(
                 modifier = Modifier.size(16.dp),
             )
         }
+    }
+}
+
+/**
+ * Compact download icon inside a circular filling progress ring.
+ * Reused inside FloatingBottomBar and LinkViewerActivity's top toolbar.
+ */
+@Composable
+fun DownloadProgressRingIcon(
+    progress: Float,
+    isComplete: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Soodoh.colors
+    val animatedSweep by animateFloatAsState(
+        targetValue = (if (isComplete) 1f else progress.coerceIn(0.06f, 0.99f)) * 360f,
+        animationSpec = SoodohMotion.snappySpring(),
+        label = "dl_ring_sweep",
+    )
+    val trackColor = colors.basicGrayAlpha8
+    val ringColor = colors.brand500
+    val interaction = remember { MutableInteractionSource() }
+
+    Box(
+        modifier = modifier
+            .size(26.dp)
+            .clip(CircleShape)
+            .soodohPress(interaction, targetScale = 0.88f)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+            )
+            .semantics {
+                contentDescription = if (isComplete) "Download complete. Open downloads." else "Downloading. Open downloads."
+            }
+            .testTag("download_progress_ring"),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val strokePx = 2.dp.toPx()
+            drawArc(
+                color = trackColor,
+                startAngle = 0f,
+                sweepAngle = 360f,
+                useCenter = false,
+                style = Stroke(width = strokePx, cap = StrokeCap.Round),
+            )
+            drawArc(
+                color = ringColor,
+                startAngle = -90f,
+                sweepAngle = animatedSweep,
+                useCenter = false,
+                style = Stroke(width = strokePx, cap = StrokeCap.Round),
+            )
+        }
+        SoodohIcon(
+            imageVector = if (isComplete) PixelIcons.Check else PixelIcons.Download,
+            contentDescription = null,
+            tint = if (isComplete) colors.brand500 else colors.textDefault,
+            modifier = Modifier.size(12.dp),
+        )
+    }
+}
+
+/**
+ * Fluid curved-arc droplet gliding smoothly into the bottom URL pill when a download starts.
+ * Uses pure graphicsLayer transforms (zero layout/recomposition jitter) for native 120 FPS motion.
+ */
+@Composable
+fun DownloadFlyIntoBarEffect(
+    triggerNonce: Int,
+    modifier: Modifier = Modifier,
+) {
+    if (triggerNonce <= 0) return
+    val colors = Soodoh.colors
+    val density = LocalDensity.current
+    val progress = remember(triggerNonce) { Animatable(0f) }
+
+    LaunchedEffect(triggerNonce) {
+        progress.snapTo(0f)
+        progress.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = 680, easing = androidx.compose.animation.core.FastOutSlowInEasing),
+        )
+    }
+
+    val p = progress.value
+    if (p >= 0.995f) return
+
+    // Curved arc: lifts briefly before accelerating gently straight down into the bottom pill center
+    val risePx = with(density) { 210.dp.toPx() }
+    val swayPx = with(density) { 24.dp.toPx() }
+    val eased = p * p * (3f - 2f * p)
+    val yOffset = -risePx * (1f - eased) - kotlin.math.sin(p * Math.PI).toFloat() * with(density) { 18.dp.toPx() }
+    val xOffset = kotlin.math.sin(p * Math.PI).toFloat() * swayPx
+    val alpha = when {
+        p < 0.14f -> p / 0.14f
+        p > 0.72f -> (1f - p) / 0.28f
+        else -> 1f
+    }.coerceIn(0f, 1f)
+    val scale = when {
+        p < 0.22f -> 0.65f + (p / 0.22f) * 0.45f
+        else -> 1.10f - ((p - 0.22f) / 0.78f) * 0.62f
+    }.coerceIn(0.45f, 1.12f)
+
+    Box(
+        modifier = modifier
+            .graphicsLayer {
+                translationX = xOffset
+                translationY = yOffset
+                this.alpha = alpha
+                scaleX = scale
+                scaleY = scale
+            }
+            .size(34.dp)
+            .shadow(12.dp, CircleShape, ambientColor = colors.brand500.copy(alpha = 0.45f), spotColor = colors.brand500.copy(alpha = 0.55f))
+            .clip(CircleShape)
+            .background(colors.brand500)
+            .border(1.5.dp, colors.onBrand.copy(alpha = 0.25f), CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        SoodohIcon(
+            imageVector = PixelIcons.Download,
+            contentDescription = null,
+            tint = colors.onBrand,
+            modifier = Modifier.size(15.dp),
+        )
     }
 }

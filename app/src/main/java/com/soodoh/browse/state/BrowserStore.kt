@@ -39,6 +39,14 @@ private val DefaultSpeedDialFolders = listOf(
         id = "folder_home",
         name = "Home",
         sites = DefaultPins,
+        widgets = listOf(
+            HomeWidget(
+                id = "w_default_shield",
+                type = HomeWidgetType.AD_BLOCK_STATS,
+                size = HomeWidgetSize.SQUARE,
+            ),
+        ),
+        itemOrder = listOf("w_default_shield") + DefaultPins.map { "s_${it.id}" },
     ),
     SpeedDialFolder(
         id = "folder_shopping",
@@ -522,35 +530,70 @@ class BrowserStore(
         switchToIt: Boolean = true,
         isPrivate: Boolean = false,
         clipboardText: String? = null,
+        parentTabId: String? = null,
+        forceWebTab: Boolean = false,
     ): String {
-        val tab = if (!url.isNullOrBlank()) {
-            val norm = normalizeNavigableUrl(url)
-            val domain = extractCleanHost(norm)
-            TabState(
-                title = domain,
-                url = norm,
-                domain = domain,
-                isLoading = true,
-                loadProgress = 0.08f,
-                isSecure = norm.startsWith("https://"),
-                navVersion = 1,
-                isPrivate = isPrivate,
-            )
-        } else {
-            TabState(
-                title = if (isPrivate) "Private Tab" else "New Tab",
-                url = NEW_TAB_URL,
-                domain = "",
-                isLoading = false,
-                loadProgress = 1f,
-                isPrivate = isPrivate,
-            )
+        val rawUrl = url?.trim().orEmpty()
+        val isBlankPlaceholder = rawUrl.isEmpty() || rawUrl.equals("about:blank", ignoreCase = true)
+        val tab = when {
+            !isBlankPlaceholder -> {
+                val norm = normalizeNavigableUrl(rawUrl)
+                val domain = extractCleanHost(norm)
+                TabState(
+                    title = domain,
+                    url = norm,
+                    domain = domain,
+                    isLoading = true,
+                    loadProgress = 0.08f,
+                    isSecure = norm.startsWith("https://"),
+                    navVersion = 1,
+                    isPrivate = isPrivate,
+                    parentTabId = parentTabId,
+                )
+            }
+            forceWebTab -> {
+                // Adopted OAuth / window.open("") popup: must stay a real web tab (never Speed Dial)
+                // so the live Chromium popup renders immediately while waiting for location redirects.
+                TabState(
+                    title = "Loading...",
+                    url = "about:blank",
+                    domain = "",
+                    isLoading = true,
+                    loadProgress = 0.08f,
+                    isSecure = true,
+                    navVersion = 1,
+                    isPrivate = isPrivate,
+                    parentTabId = parentTabId,
+                )
+            }
+            else -> {
+                TabState(
+                    title = if (isPrivate) "Private Tab" else "New Tab",
+                    url = NEW_TAB_URL,
+                    domain = "",
+                    isLoading = false,
+                    loadProgress = 1f,
+                    isPrivate = isPrivate,
+                    parentTabId = parentTabId,
+                )
+            }
         }
-        val willOpenSearch = switchToIt && focusSearch && url == null
+        val willOpenSearch = switchToIt && focusSearch && isBlankPlaceholder && !forceWebTab
         val clipSuggestion = if (willOpenSearch) parseClipboard(clipboardText, _state.value.settings.searchEngine) else null
         _state.update { state ->
+            // Insert child popup/new-tab right next to its parent tab (matches Chrome/Brave tab order).
+            val nextTabs = if (parentTabId != null) {
+                val parentIdx = state.tabs.indexOfFirst { it.id == parentTabId }
+                if (parentIdx >= 0) {
+                    state.tabs.toMutableList().apply { add(parentIdx + 1, tab) }
+                } else {
+                    state.tabs + tab
+                }
+            } else {
+                state.tabs + tab
+            }
             state.copy(
-                tabs = state.tabs + tab,
+                tabs = nextTabs,
                 activeTabId = if (switchToIt) tab.id else state.activeTabId,
                 isSwitcherOpen = if (switchToIt) false else state.isSwitcherOpen,
                 isSearchOpen = willOpenSearch,
@@ -564,7 +607,7 @@ class BrowserStore(
                 editingPinId = null,
             )
         }
-        if (url != null && !isPrivate) {
+        if (!isBlankPlaceholder && !isPrivate) {
             recordHistory(tab.title, tab.url, tab.domain)
         }
         persist()
@@ -607,6 +650,7 @@ class BrowserStore(
     /** Immediately closes the tab and frees its browser RAM - zero toast/undo clutter. */
     fun closeTab(tabId: String) {
         val current = _state.value
+        val closing = current.tabs.firstOrNull { it.id == tabId } ?: return
         val remaining = current.tabs.filterNot { it.id == tabId }
         onDestroyWebViews(listOf(tabId))
 
@@ -625,9 +669,13 @@ class BrowserStore(
             }
         } else {
             val idx = current.tabs.indexOfFirst { it.id == tabId }.coerceAtLeast(0)
+            // If closing the active child/popup tab, return straight to its opener tab (like Chrome/Brave).
             val nextActive = if (current.activeTabId == tabId) {
-                remaining[idx.coerceAtMost(remaining.lastIndex)].id
-            } else current.activeTabId
+                val parentAlive = closing.parentTabId?.takeIf { pid -> remaining.any { it.id == pid } }
+                parentAlive ?: remaining[idx.coerceAtMost(remaining.lastIndex)].id
+            } else {
+                current.activeTabId
+            }
             _state.update { it.copy(tabs = remaining, activeTabId = nextActive) }
         }
         persist()
@@ -829,6 +877,86 @@ class BrowserStore(
         persist()
     }
 
+    fun addWidgetToFolder(folderId: String, type: HomeWidgetType, size: HomeWidgetSize) {
+        val newWidget = HomeWidget(type = type, size = size)
+        _state.update { state ->
+            val updatedFolders = state.speedDialFolders.map { f ->
+                if (f.id != folderId) f
+                else {
+                    val existingKeys = f.orderedEntries().map { it.stableKey }
+                    val newKey = "w_${newWidget.id}"
+                    f.copy(
+                        widgets = listOf(newWidget) + f.widgets,
+                        itemOrder = listOf(newKey) + existingKeys,
+                    )
+                }
+            }
+            state.copy(speedDialFolders = updatedFolders)
+        }
+        persist()
+    }
+
+    fun removeWidgetFromFolder(folderId: String, widgetId: String) {
+        val removeKey = "w_$widgetId"
+        _state.update { state ->
+            val updatedFolders = state.speedDialFolders.map { f ->
+                if (f.id != folderId) f
+                else f.copy(
+                    widgets = f.widgets.filterNot { it.id == widgetId },
+                    itemOrder = f.itemOrder.filterNot { it == removeKey },
+                )
+            }
+            state.copy(speedDialFolders = updatedFolders)
+        }
+        persist()
+    }
+
+    fun resizeWidgetInFolder(folderId: String, widgetId: String, newSize: HomeWidgetSize) {
+        _state.update { state ->
+            val updatedFolders = state.speedDialFolders.map { f ->
+                if (f.id != folderId) f
+                else f.copy(
+                    widgets = f.widgets.map { w ->
+                        if (w.id == widgetId) w.copy(size = newSize) else w
+                    },
+                )
+            }
+            state.copy(speedDialFolders = updatedFolders)
+        }
+        persist()
+    }
+
+    fun reorderEntriesInFolder(folderId: String, fromKey: String, toKey: String) {
+        if (fromKey == toKey) return
+        _state.update { state ->
+            val updatedFolders = state.speedDialFolders.map { f ->
+                if (f.id != folderId) f
+                else {
+                    val entries = f.orderedEntries().map { it.stableKey }.toMutableList()
+                    val fromIdx = entries.indexOf(fromKey)
+                    val toIdx = entries.indexOf(toKey)
+                    if (fromIdx < 0 || toIdx < 0) f
+                    else {
+                        val moved = entries.removeAt(fromIdx)
+                        entries.add(toIdx, moved)
+                        val siteMap = f.sites.associateBy { "s_${it.id}" }
+                        val reorderedSites = entries.mapNotNull { siteMap[it] }
+                        f.copy(
+                            sites = if (reorderedSites.size == f.sites.size) reorderedSites else f.sites,
+                            itemOrder = entries,
+                        )
+                    }
+                }
+            }
+            val homeSites = updatedFolders.firstOrNull { it.id == "folder_home" }?.sites ?: state.pins
+            state.copy(
+                speedDialFolders = updatedFolders,
+                pins = if (folderId == "folder_home") homeSites else state.pins,
+            )
+        }
+        persist()
+    }
+
     fun openEditPin(pinId: String) {
         _state.update { it.copy(editingPinId = pinId, activePanel = OverlayPanel.EDIT_PIN) }
     }
@@ -943,13 +1071,22 @@ class BrowserStore(
         _state.update { it.copy(activePanel = OverlayPanel.NONE, editingPinId = null) }
     }
 
-    fun toggleDesktopMode() {
+    fun toggleDesktopMode(reload: Boolean = true) {
         val active = _state.value.activeTab
         val next = !active.isDesktopMode
         _state.update { state ->
             state.copy(
                 activePanel = OverlayPanel.NONE,
-                tabs = state.tabs.map { if (it.id == active.id) it.copy(isDesktopMode = next, reloadNonce = it.reloadNonce + 1) else it },
+                tabs = state.tabs.map {
+                    if (it.id == active.id) {
+                        it.copy(
+                            isDesktopMode = next,
+                            reloadNonce = if (reload) it.reloadNonce + 1 else it.reloadNonce,
+                        )
+                    } else {
+                        it
+                    }
+                },
             )
         }
         persist()
@@ -1335,6 +1472,46 @@ class BrowserStore(
         persist()
     }
 
+    fun setHomepageWallpaper(wallpaper: HomepageWallpaper) {
+        _state.update { it.copy(settings = it.settings.copy(homepageWallpaper = wallpaper)) }
+        persist()
+    }
+
+    fun setHomepageWallpaperPhoto(path: String) {
+        val cleaned = path.trim()
+        _state.update {
+            it.copy(
+                settings = it.settings.copy(
+                    homepageWallpaperPhotoPath = cleaned,
+                    homepageWallpaper = if (cleaned.isNotEmpty()) {
+                        HomepageWallpaper.PHOTO
+                    } else if (it.settings.homepageWallpaper == HomepageWallpaper.PHOTO) {
+                        HomepageWallpaper.NONE
+                    } else {
+                        it.settings.homepageWallpaper
+                    },
+                ),
+            )
+        }
+        persist()
+    }
+
+    fun setSpeedDialLayout(layout: SpeedDialLayout) {
+        _state.update { it.copy(settings = it.settings.copy(speedDialLayout = layout)) }
+        persist()
+    }
+
+    fun setSpeedDialColumns(columns: Int) {
+        val safe = columns.coerceIn(3, 5)
+        _state.update { it.copy(settings = it.settings.copy(speedDialColumns = safe)) }
+        persist()
+    }
+
+    fun setShowSpeedDialTitles(show: Boolean) {
+        _state.update { it.copy(settings = it.settings.copy(showSpeedDialTitles = show)) }
+        persist()
+    }
+
     // ---------------- Debounced Off-Main-Thread Local Persistence ----------------
     private fun persist() {
         val snapshot = _state.value
@@ -1378,7 +1555,7 @@ class BrowserStore(
             root.put("tabs", tabsArr)
 
             val archArr = JSONArray()
-            s.archivedTabs.take(30).forEach { t ->
+            s.archivedTabs.take(100).forEach { t ->
                 archArr.put(
                     JSONObject()
                         .put("id", t.id)
@@ -1403,7 +1580,25 @@ class BrowserStore(
                     if (p.customColorArgb != null) o.put("color", p.customColorArgb)
                     sitesArr.put(o)
                 }
-                foldersArr.put(JSONObject().put("id", f.id).put("name", f.name).put("sites", sitesArr))
+                val widgetsArr = JSONArray()
+                f.widgets.forEach { w ->
+                    widgetsArr.put(
+                        JSONObject()
+                            .put("id", w.id)
+                            .put("type", w.type.name)
+                            .put("size", w.size.name),
+                    )
+                }
+                val orderArr = JSONArray()
+                f.itemOrder.forEach { orderArr.put(it) }
+                foldersArr.put(
+                    JSONObject()
+                        .put("id", f.id)
+                        .put("name", f.name)
+                        .put("sites", sitesArr)
+                        .put("widgets", widgetsArr)
+                        .put("itemOrder", orderArr),
+                )
             }
             root.put("speedDialFolders", foldersArr)
             root.put("activeFolderIndex", s.activeFolderIndex)
@@ -1427,13 +1622,13 @@ class BrowserStore(
             root.put("bookmarks", bmArr)
 
             val hArr = JSONArray()
-            s.history.take(60).forEach { h ->
+            s.history.take(500).forEach { h ->
                 hArr.put(JSONObject().put("id", h.id).put("title", h.title).put("url", h.url).put("domain", h.domain).put("ts", h.visitedTimestampMs))
             }
             root.put("history", hArr)
 
             val dlArr = JSONArray()
-            s.downloads.take(40).forEach { d ->
+            s.downloads.take(200).forEach { d ->
                 dlArr.put(
                     JSONObject()
                         .put("id", d.id)
@@ -1458,7 +1653,12 @@ class BrowserStore(
                     .put("stripLinks", s.settings.stripTrackingLinks)
                     .put("block3pCookies", s.settings.blockThirdPartyCookies)
                     .put("homepageUrl", s.settings.homepageUrl)
-                    .put("tabBarStyle", s.settings.tabBarStyle.name),
+                    .put("tabBarStyle", s.settings.tabBarStyle.name)
+                    .put("homepageWallpaper", s.settings.homepageWallpaper.name)
+                    .put("homepageWallpaperPhoto", s.settings.homepageWallpaperPhotoPath)
+                    .put("speedDialLayout", s.settings.speedDialLayout.name)
+                    .put("speedDialColumns", s.settings.speedDialColumns)
+                    .put("showSpeedDialTitles", s.settings.showSpeedDialTitles),
             )
             prefs.edit().putString("payload", root.toString()).apply()
         }
@@ -1487,7 +1687,12 @@ class BrowserStore(
                 stripTrackingLinks = settingsObj?.optBoolean("stripLinks", true) ?: true,
                 blockThirdPartyCookies = settingsObj?.optBoolean("block3pCookies", true) ?: true,
                 homepageUrl = settingsObj?.optString("homepageUrl", "") ?: "",
-                tabBarStyle = enumOrDefault(settingsObj?.optString("tabBarStyle"), TabBarStyle.ICON_ONLY),
+                tabBarStyle = enumOrDefault(settingsObj?.optString("tabBarStyle"), TabBarStyle.ICON_AND_TITLE),
+                homepageWallpaper = enumOrDefault(settingsObj?.optString("homepageWallpaper"), HomepageWallpaper.SHIMMER),
+                homepageWallpaperPhotoPath = settingsObj?.optString("homepageWallpaperPhoto", "") ?: "",
+                speedDialLayout = enumOrDefault(settingsObj?.optString("speedDialLayout"), SpeedDialLayout.GRID),
+                speedDialColumns = (settingsObj?.optInt("speedDialColumns", 4) ?: 4).coerceIn(3, 5),
+                showSpeedDialTitles = settingsObj?.optBoolean("showSpeedDialTitles", true) ?: true,
             )
             BrowserState(
                 tabs = tabs,
@@ -1544,7 +1749,30 @@ class BrowserStore(
                 val id = o.optString("id").ifBlank { UUID.randomUUID().toString() }
                 val name = o.optString("name").ifBlank { "Folder" }
                 val sites = parsePins(o.optJSONArray("sites")).distinctBy { it.id }
-                add(SpeedDialFolder(id = id, name = name, sites = sites))
+                val widgets = parseWidgets(o.optJSONArray("widgets")).distinctBy { it.id }
+                val orderArr = o.optJSONArray("itemOrder")
+                val itemOrder = buildList {
+                    if (orderArr != null) {
+                        for (j in 0 until orderArr.length()) {
+                            val k = orderArr.optString(j)
+                            if (k.isNotBlank()) add(k)
+                        }
+                    }
+                }
+                add(SpeedDialFolder(id = id, name = name, sites = sites, widgets = widgets, itemOrder = itemOrder))
+            }
+        }
+    }
+
+    private fun parseWidgets(arr: JSONArray?): List<HomeWidget> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id").ifBlank { UUID.randomUUID().toString() }
+                val type = enumOrDefault(o.optString("type"), HomeWidgetType.CLOCK)
+                val size = enumOrDefault(o.optString("size"), HomeWidgetSize.SQUARE)
+                add(HomeWidget(id = id, type = type, size = size))
             }
         }
     }

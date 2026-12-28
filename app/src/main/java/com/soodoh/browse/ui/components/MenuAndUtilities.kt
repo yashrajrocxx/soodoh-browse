@@ -926,15 +926,25 @@ private fun DownloadsPanel(
     onClearDownloads: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val colors = Soodoh.colors
     val context = LocalContext.current
     val managed by SoodohDownloadManager.downloads.collectAsStateWithLifecycle()
-    val defaultThreads by SoodohDownloadManager.defaultThreads.collectAsStateWithLifecycle()
     var confirmClear by remember { mutableStateOf(false) }
 
+    // Deduplicate legacy entries against the authoritative native SoodohDownloadManager list.
+    val visibleLegacy = remember(managed, downloads) {
+        val managedUrls = managed.map { it.url.trimEnd('/') }.toSet()
+        val managedNames = managed.map { it.fileName.lowercase() }.toSet()
+        downloads.filterNot { d ->
+            (d.url.isNotBlank() && d.url.trimEnd('/') in managedUrls) ||
+                d.fileName.lowercase() in managedNames
+        }
+    }
+
     val activeManaged = remember(managed) { managed.count { it.isActive } }
-    val finishedCount = remember(managed, downloads) { managed.count { !it.isActive && it.status != DownloadStatus.PAUSED } + downloads.size }
-    val totalCount = managed.size + downloads.size
+    val finishedCount = remember(managed, visibleLegacy) {
+        managed.count { !it.isActive && it.status != DownloadStatus.PAUSED } + visibleLegacy.size
+    }
+    val totalCount = managed.size + visibleLegacy.size
 
     PanelHeader(
         title = "Downloads",
@@ -960,65 +970,6 @@ private fun DownloadsPanel(
         onDismiss = onDismiss,
     )
 
-    // Connection / thread count selector bar
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            BasicText(
-                text = "Parallel connections",
-                style = SoodohType.Caption.copy(color = colors.textMuted, fontWeight = FontWeight.Medium),
-            )
-            if (activeManaged > 0) {
-                Box(
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(colors.brand500.copy(alpha = 0.14f))
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                ) {
-                    BasicText(
-                        text = "$activeManaged active",
-                        style = SoodohType.Caption.copy(
-                            color = colors.brand500,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        ),
-                    )
-                }
-            }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            SoodohDownloadManager.ALLOWED_THREAD_COUNTS.forEach { count ->
-                val active = count == defaultThreads
-                val chipShape = remember { RoundedCornerShape(7.dp) }
-                Box(
-                    modifier = Modifier
-                        .clip(chipShape)
-                        .background(if (active) colors.textDefault else colors.bgInputSoft)
-                        .border(SoodohMetrics.HairlineThin, if (active) colors.textDefault else colors.borderDefault, chipShape)
-                        .clickable { SoodohDownloadManager.setDefaultThreads(count) }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                ) {
-                    BasicText(
-                        text = "${count}x",
-                        style = SoodohType.Tabular.copy(
-                            color = if (active) colors.textInverted else colors.textSubtle,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        ),
-                    )
-                }
-            }
-        }
-    }
-
     if (totalCount == 0) {
         EmptyStateBlock(icon = PixelIcons.Download, message = "Files you download appear here")
     } else {
@@ -1026,7 +977,7 @@ private fun DownloadsPanel(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = 420.dp)
-                .padding(horizontal = 6.dp),
+                .padding(horizontal = 4.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             items(managed, key = { "m_${it.id}" }) { item ->
@@ -1041,19 +992,15 @@ private fun DownloadsPanel(
                             onOpenUrl(item.url, item.fileName)
                         }
                     },
+                    onRename = { newName -> SoodohDownloadManager.rename(context, item.id, newName) },
                     onShare = { SoodohDownloadManager.shareFile(context, item) },
                     onRemove = {
                         confirmClear = false
                         SoodohDownloadManager.remove(item.id)
                     },
-                    modifier = Modifier.animateItem(
-                        fadeInSpec = SoodohMotion.snappySpring(),
-                        fadeOutSpec = tween(140),
-                        placementSpec = SoodohMotion.snappySpring(),
-                    ),
                 )
             }
-            items(downloads, key = { "l_${it.id}" }) { d ->
+            items(visibleLegacy, key = { "l_${it.id}" }) { d ->
                 UtilityListRow(
                     title = d.fileName,
                     subtitle = "${d.sourceDomain} · ${d.sizeLabel} · ${d.statusLabel}",
@@ -1067,11 +1014,6 @@ private fun DownloadsPanel(
                         confirmClear = false
                         onDeleteDownload(d.id)
                     },
-                    modifier = Modifier.animateItem(
-                        fadeInSpec = SoodohMotion.snappySpring(),
-                        fadeOutSpec = tween(140),
-                        placementSpec = SoodohMotion.snappySpring(),
-                    ),
                 )
             }
         }
@@ -1086,12 +1028,16 @@ private fun ManagedDownloadCard(
     onRetry: () -> Unit,
     onCancel: () -> Unit,
     onOpen: () -> Unit,
+    onRename: (String) -> Boolean,
     onShare: () -> Unit,
     onRemove: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = Soodoh.colors
-    val shape = remember { RoundedCornerShape(12.dp) }
+    val shape = remember { RoundedCornerShape(14.dp) }
+    var renaming by remember(item.id) { mutableStateOf(false) }
+    var renameDraft by remember(item.id, item.fileName) { mutableStateOf(item.fileName) }
+
     val animProgress by animateFloatAsState(
         targetValue = if (item.status == DownloadStatus.COMPLETED) 1f else item.progress,
         animationSpec = SoodohMotion.snappySpring(),
@@ -1105,9 +1051,8 @@ private fun ManagedDownloadCard(
             val eta = formatDownloadEta(item.etaSeconds)
             if (eta.isNotEmpty()) "$speed · $eta" else speed
         }
-        DownloadStatus.MERGING -> "Saving file..."
         DownloadStatus.PAUSED -> "Paused"
-        DownloadStatus.COMPLETED -> "Completed"
+        DownloadStatus.COMPLETED -> "Tap to open"
         DownloadStatus.FAILED -> item.errorMessage.ifBlank { "Failed" }
         DownloadStatus.CANCELED -> "Canceled"
     }
@@ -1130,12 +1075,13 @@ private fun ManagedDownloadCard(
                 color = if (item.status == DownloadStatus.FAILED) colors.danger.copy(alpha = 0.5f) else colors.borderDefault,
                 shape = shape,
             )
-            .clickable(enabled = item.status == DownloadStatus.COMPLETED, onClick = onOpen)
-            .padding(12.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = item.status == DownloadStatus.COMPLETED && !renaming, onClick = onOpen),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -1147,7 +1093,11 @@ private fun ManagedDownloadCard(
                 contentAlignment = Alignment.Center,
             ) {
                 SoodohIcon(
-                    imageVector = if (item.status == DownloadStatus.COMPLETED) PixelIcons.Check else PixelIcons.Download,
+                    imageVector = when (item.status) {
+                        DownloadStatus.COMPLETED -> PixelIcons.Check
+                        DownloadStatus.FAILED -> PixelIcons.Close
+                        else -> PixelIcons.Download
+                    },
                     contentDescription = null,
                     tint = when (item.status) {
                         DownloadStatus.FAILED -> colors.danger
@@ -1157,14 +1107,14 @@ private fun ManagedDownloadCard(
                     modifier = Modifier.size(16.dp),
                 )
             }
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 BasicText(
                     text = item.fileName,
                     style = SoodohType.Label.copy(
                         color = colors.textDefault,
                         fontWeight = FontWeight.SemiBold,
                     ),
-                    maxLines = 1,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                 )
                 BasicText(
@@ -1176,23 +1126,122 @@ private fun ManagedDownloadCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            if (item.isActive || item.status == DownloadStatus.PAUSED) {
-                val connShape = remember { RoundedCornerShape(6.dp) }
-                Box(
-                    modifier = Modifier
-                        .clip(connShape)
-                        .background(colors.bgInputSoft)
-                        .padding(horizontal = 6.dp, vertical = 3.dp),
-                ) {
-                    BasicText(
-                        text = if (item.isActive) "${item.activeThreads.coerceAtLeast(1)}/${item.maxThreads}c" else "${item.maxThreads}c",
-                        style = SoodohType.Tabular.copy(
-                            color = colors.textSubtle,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Medium,
-                        ),
-                    )
+            // Minimal inline icon controls (no chunky Open button!)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                when (item.status) {
+                    DownloadStatus.CONNECTING, DownloadStatus.DOWNLOADING -> {
+                        TactileIconButton(
+                            icon = PixelIcons.Close,
+                            contentDescription = "Cancel",
+                            variant = TactileButtonVariant.DangerSoft,
+                            onClick = onCancel,
+                            iconSize = 13.dp,
+                            visualSize = 30.dp,
+                        )
+                    }
+                    DownloadStatus.PAUSED -> {
+                        TactileIconButton(
+                            icon = PixelIcons.Reload,
+                            contentDescription = "Resume",
+                            variant = TactileButtonVariant.Primary,
+                            onClick = onResume,
+                            iconSize = 13.dp,
+                            visualSize = 30.dp,
+                        )
+                        TactileIconButton(
+                            icon = PixelIcons.Close,
+                            contentDescription = "Cancel",
+                            variant = TactileButtonVariant.Soft,
+                            onClick = onCancel,
+                            iconSize = 13.dp,
+                            visualSize = 30.dp,
+                        )
+                    }
+                    DownloadStatus.COMPLETED -> {
+                        TactileIconButton(
+                            icon = PixelIcons.Edit,
+                            contentDescription = "Rename file",
+                            variant = TactileButtonVariant.Soft,
+                            onClick = {
+                                renameDraft = item.fileName
+                                renaming = !renaming
+                            },
+                            iconSize = 13.dp,
+                            visualSize = 30.dp,
+                        )
+                        TactileIconButton(
+                            icon = PixelIcons.Share,
+                            contentDescription = "Share file",
+                            variant = TactileButtonVariant.Soft,
+                            onClick = onShare,
+                            iconSize = 13.dp,
+                            visualSize = 30.dp,
+                        )
+                        TactileIconButton(
+                            icon = PixelIcons.Trash,
+                            contentDescription = "Delete entry",
+                            variant = TactileButtonVariant.DangerSoft,
+                            onClick = onRemove,
+                            iconSize = 13.dp,
+                            visualSize = 30.dp,
+                        )
+                    }
+                    DownloadStatus.FAILED, DownloadStatus.CANCELED -> {
+                        TactileIconButton(
+                            icon = PixelIcons.Reload,
+                            contentDescription = "Retry",
+                            variant = TactileButtonVariant.Soft,
+                            onClick = onRetry,
+                            iconSize = 13.dp,
+                            visualSize = 30.dp,
+                        )
+                        TactileIconButton(
+                            icon = PixelIcons.Trash,
+                            contentDescription = "Delete entry",
+                            variant = TactileButtonVariant.DangerSoft,
+                            onClick = onRemove,
+                            iconSize = 13.dp,
+                            visualSize = 30.dp,
+                        )
+                    }
                 }
+            }
+        }
+
+        if (renaming) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                SoodohInputField(
+                    value = renameDraft,
+                    placeholder = "New filename",
+                    onValueChange = { renameDraft = it },
+                    onImeAction = {
+                        if (onRename(renameDraft)) renaming = false
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                TactileIconButton(
+                    icon = PixelIcons.Check,
+                    contentDescription = "Save name",
+                    variant = TactileButtonVariant.Primary,
+                    onClick = { if (onRename(renameDraft)) renaming = false },
+                    iconSize = 14.dp,
+                    visualSize = 34.dp,
+                )
+                TactileIconButton(
+                    icon = PixelIcons.Close,
+                    contentDescription = "Cancel rename",
+                    variant = TactileButtonVariant.Soft,
+                    onClick = { renaming = false },
+                    iconSize = 14.dp,
+                    visualSize = 34.dp,
+                )
             }
         }
 
@@ -1205,14 +1254,14 @@ private fun ManagedDownloadCard(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(5.dp)
+                        .height(4.dp)
                         .clip(CircleShape)
                         .background(colors.basicGrayAlpha8),
                 ) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth(animProgress.coerceIn(0.02f, 1f))
-                            .height(5.dp)
+                            .height(4.dp)
                             .clip(CircleShape)
                             .background(if (item.status == DownloadStatus.PAUSED) colors.textMuted else colors.brand500),
                     )
@@ -1221,105 +1270,18 @@ private fun ManagedDownloadCard(
                     text = "${(item.progress * 100).toInt()}%",
                     style = SoodohType.Tabular.copy(
                         color = colors.textSubtle,
-                        fontSize = 11.sp,
+                        fontSize = 10.5.sp,
                         fontWeight = FontWeight.SemiBold,
                     ),
                 )
-            }
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            when (item.status) {
-                DownloadStatus.CONNECTING, DownloadStatus.DOWNLOADING -> {
-                    TactileLabelButton(
-                        label = "Pause",
-                        variant = TactileButtonVariant.Soft,
-                        size = TactileButtonSize.Compact,
-                        fillWidth = true,
-                        onClick = onPause,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TactileLabelButton(
-                        label = "Cancel",
-                        variant = TactileButtonVariant.DangerSoft,
-                        size = TactileButtonSize.Compact,
-                        fillWidth = true,
-                        onClick = onCancel,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                DownloadStatus.PAUSED -> {
-                    TactileLabelButton(
-                        label = "Resume",
-                        variant = TactileButtonVariant.Primary,
-                        size = TactileButtonSize.Compact,
-                        fillWidth = true,
-                        onClick = onResume,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TactileLabelButton(
-                        label = "Cancel",
-                        variant = TactileButtonVariant.DangerSoft,
-                        size = TactileButtonSize.Compact,
-                        fillWidth = true,
-                        onClick = onCancel,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                DownloadStatus.COMPLETED -> {
-                    TactileLabelButton(
-                        label = "Open",
-                        leadingIcon = PixelIcons.ExternalLink,
-                        variant = TactileButtonVariant.Primary,
-                        size = TactileButtonSize.Compact,
-                        fillWidth = true,
-                        onClick = onOpen,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TactileIconButton(
-                        icon = PixelIcons.Share,
-                        contentDescription = "Share file",
-                        variant = TactileButtonVariant.Soft,
-                        onClick = onShare,
-                        iconSize = 14.dp,
-                        visualSize = 32.dp,
-                    )
-                    TactileIconButton(
-                        icon = PixelIcons.Trash,
-                        contentDescription = "Remove entry",
-                        variant = TactileButtonVariant.Soft,
-                        onClick = onRemove,
-                        iconSize = 14.dp,
-                        visualSize = 32.dp,
-                    )
-                }
-                DownloadStatus.FAILED, DownloadStatus.CANCELED -> {
-                    TactileLabelButton(
-                        label = "Retry",
-                        leadingIcon = PixelIcons.Reload,
-                        variant = TactileButtonVariant.Primary,
-                        size = TactileButtonSize.Compact,
-                        fillWidth = true,
-                        onClick = onRetry,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TactileIconButton(
-                        icon = PixelIcons.Trash,
-                        contentDescription = "Remove entry",
-                        variant = TactileButtonVariant.Soft,
-                        onClick = onRemove,
-                        iconSize = 14.dp,
-                        visualSize = 32.dp,
-                    )
-                }
-                DownloadStatus.MERGING -> {
+                if (item.isActive) {
                     BasicText(
-                        text = "Merging downloaded chunks...",
-                        style = SoodohType.Caption.copy(color = colors.textMuted),
+                        text = "Pause",
+                        style = SoodohType.Caption.copy(
+                            color = colors.brand500,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        modifier = Modifier.clickable(onClick = onPause),
                     )
                 }
             }

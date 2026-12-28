@@ -33,6 +33,7 @@ class BottomBarScrollController(
     private var lastDy: Int = 0
     private var hasSeenScrollOffset: Boolean = false
     private var isFlung: Boolean = false
+    private var drivenByFallbackGesture: Boolean = false
     private var targetSnap: Float = 0f
 
     // Crisp fast-out deceleration matching native native bottom-bar snap motion.
@@ -50,14 +51,19 @@ class BottomBarScrollController(
         val safeTravel = travelPx.coerceAtLeast(1f)
         val clampedMax = maxScrollY.coerceAtLeast(0)
 
-        // Short / non-scrollable page: keep bar permanently visible.
+        // Short / non-scrollable root document (common on Shorts / Reels / TikTok inner scrollers).
+        // When fallback touch tracking is already hiding/managing the bar, ignore root (0,0) events
+        // emitted when the feed switches URLs between items!
         if (clampedMax < (safeTravel * 0.6f).toInt()) {
-            lastScrollY = scrollY.coerceAtLeast(0)
-            lastDy = 0
-            hasSeenScrollOffset = false
-            if (targetSnap != 0f || fractionState.floatValue > 0f) animateTo(0f)
+            if (!drivenByFallbackGesture) {
+                lastScrollY = scrollY.coerceAtLeast(0)
+                lastDy = 0
+                hasSeenScrollOffset = false
+                if (targetSnap != 0f || fractionState.floatValue > 0f) animateTo(0f)
+            }
             return
         }
+        drivenByFallbackGesture = false
 
         // At top of page: always reveal cleanly.
         if (scrollY <= 8) {
@@ -136,6 +142,7 @@ class BottomBarScrollController(
      */
     fun onFallbackDrag(dyPx: Int) {
         if (dyPx == 0) return
+        drivenByFallbackGesture = true
         val safeTravel = travelPx.coerceAtLeast(1f)
         lastDy = dyPx
         snapTo((fractionState.floatValue + dyPx / safeTravel).coerceIn(0f, 1f))
@@ -146,6 +153,7 @@ class BottomBarScrollController(
      * `yVelocityPxPerSec < 0` means finger flicked up (scrolling down → hide bar).
      */
     fun onFallbackDragEnd(yVelocityPxPerSec: Float) {
+        drivenByFallbackGesture = true
         if (abs(yVelocityPxPerSec) >= minFlingVelocityPx) {
             animateTo(if (yVelocityPxPerSec < 0f) 1f else 0f)
         } else {
@@ -166,11 +174,13 @@ class BottomBarScrollController(
 
     fun show() {
         isFlung = false
+        drivenByFallbackGesture = false
         animateTo(0f)
     }
 
     fun reset() {
         isFlung = false
+        drivenByFallbackGesture = false
         lastScrollY = 0
         lastDy = 0
         hasSeenScrollOffset = false

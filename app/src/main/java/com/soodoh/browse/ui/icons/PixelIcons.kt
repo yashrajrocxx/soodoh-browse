@@ -465,4 +465,28 @@ object PixelIcons {
             rect(11f, 14f, 2f, 2f)
         }
     }
+
+    val Grid: ImageVector by lazy {
+        px("px_grid") {
+            rect(4f, 4f, 7f, 7f)
+            rect(13f, 4f, 7f, 7f)
+            rect(4f, 13f, 7f, 7f)
+            rect(13f, 13f, 7f, 7f)
+        }
+    }
+
+    val Resize: ImageVector by lazy {
+        px("px_resize") {
+            // Left arrow head
+            rect(3f, 11f, 2f, 2f)
+            rect(5f, 9f, 2f, 2f)
+            rect(5f, 13f, 2f, 2f)
+            // Right arrow head
+            rect(19f, 11f, 2f, 2f)
+            rect(17f, 9f, 2f, 2f)
+            rect(17f, 13f, 2f, 2f)
+            // Horizontal bar
+            rect(5f, 11f, 14f, 2f)
+        }
+    }
 }

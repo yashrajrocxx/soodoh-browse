@@ -32,28 +32,31 @@ data class SoodohEngineConfig(
     val secureDnsTemplate: String = "",
     /** Prevent local LAN IP leaks over WebRTC. */
     val webRtcIpPolicy: CefriumWebRtcIpPolicy = CefriumWebRtcIpPolicy.PUBLIC_INTERFACE_ONLY,
-    /** Hard cap on simultaneously live native Chromium browser instances. */
-    val maxLiveBrowsers: Int = 4,
-    /** Cap Chromium's internal renderer process pool to prevent multi-iframe RAM spikes. */
-    val rendererProcessLimit: Int = 3,
-    /** Bound HTTP disk cache (50 MB) and media cache (20 MB) to keep footprint lean. */
-    val diskCacheSizeBytes: Long = 50L * 1024L * 1024L,
-    val mediaCacheSizeBytes: Long = 20L * 1024L * 1024L,
+    /** Hard cap on simultaneously live native Chromium browser instances (standard 6 GB+ devices). */
+    val maxLiveBrowsers: Int = 6,
+    /** Cap Chromium's internal renderer process pool to balance isolation and RAM. */
+    val rendererProcessLimit: Int = 4,
+    /** Bound HTTP disk cache (100 MB) and media cache (32 MB) for fast repeat loads. */
+    val diskCacheSizeBytes: Long = 100L * 1024L * 1024L,
+    val mediaCacheSizeBytes: Long = 32L * 1024L * 1024L,
     /** Chromium boolean switches applied before Cefrium.initialize(). */
     val chromiumSwitches: List<String> = listOf(
         "enable-quic",
         "enable-gpu-rasterization",
         "enable-zero-copy",
         "disable-background-networking",
+        "disable-component-extensions-with-background-pages",
+        "disable-default-apps",
         "disable-sync",
         "disable-breakpad",
         "disable-domain-reliability",
+        "no-pings",
     ),
     /** Chromium --enable-features merged safely with Cefrium's own features. */
     val enableFeatures: List<String> = listOf(
         "BackForwardCache",
         "ParallelDownloading",
-        "QuickIntensiveWakeUpThrottlingAfterLoading",
+        "WebAssemblyLazyCompilation",
     ),
     /** Chromium --disable-features merged safely with Cefrium's own features. */
     val disableFeatures: List<String> = listOf(
