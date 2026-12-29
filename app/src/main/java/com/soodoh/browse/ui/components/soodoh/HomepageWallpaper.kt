@@ -17,13 +17,18 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -38,6 +43,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import com.soodoh.browse.state.HomepageWallpaper
 import com.soodoh.browse.ui.theme.Soodoh
 import kotlinx.coroutines.Dispatchers
@@ -274,6 +280,7 @@ fun HomepageWallpaperBackdrop(
     wallpaper: HomepageWallpaper,
     photoPath: String,
     isDark: Boolean,
+    isActive: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val colors = Soodoh.colors
@@ -288,6 +295,7 @@ fun HomepageWallpaperBackdrop(
         HomepageWallpaper.SHIMMER -> {
             ShimmerWallpaper(
                 isDark = isDark,
+                isActive = isActive,
                 modifier = modifier.fillMaxSize(),
             )
         }
@@ -320,38 +328,75 @@ fun HomepageWallpaperBackdrop(
     }
 }
 
+@Stable
+private class ShimmerAnimationState(
+    initialPrimary: Float,
+    initialSecondary: Float,
+    initialIntroElapsedMs: Float,
+    initialIntroActive: Boolean,
+) {
+    var wavePhase by mutableFloatStateOf(initialPrimary)
+    var secondaryWavePhase by mutableFloatStateOf(initialSecondary)
+    var introElapsedMs by mutableFloatStateOf(initialIntroElapsedMs)
+    var introActive by mutableStateOf(initialIntroActive)
+}
+
 /**
  * Live monochromatic black or white shimmer animation ported natively from shimmer-tab.
  * Plays the staggered center-out intro reveal on launch and switches smoothly with theme mode.
+ * Reads animation state strictly in the draw phase (zero per-frame recompositions) and pauses
+ * automatically when covered by full-screen overlays or when the host lifecycle is paused.
  */
 @Composable
 fun ShimmerWallpaper(
     isDark: Boolean,
+    isActive: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val reducedMotion = remember(context) { isReducedMotion(context) }
     val baseColor = if (isDark) ShimmerSpec.darkStart else ShimmerSpec.lightStart
 
-    val initialPrimary = remember { Random.nextFloat() * ShimmerSpec.FULL_CIRCLE }
-    val initialSecondary = remember { Random.nextFloat() * ShimmerSpec.FULL_CIRCLE }
+    var isResumed by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> isResumed = true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> isResumed = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
-    var wavePhase by remember { mutableFloatStateOf(initialPrimary) }
-    var secondaryWavePhase by remember { mutableFloatStateOf(initialSecondary) }
-    var introElapsedMs by remember { mutableFloatStateOf(if (reducedMotion) 10_000f else -ShimmerSpec.INTRO_DELAY_MS) }
-    var introActive by remember { mutableStateOf(!reducedMotion) }
+    val animState = remember(reducedMotion) {
+        ShimmerAnimationState(
+            initialPrimary = Random.nextFloat() * ShimmerSpec.FULL_CIRCLE,
+            initialSecondary = Random.nextFloat() * ShimmerSpec.FULL_CIRCLE,
+            initialIntroElapsedMs = if (reducedMotion) 10_000f else -ShimmerSpec.INTRO_DELAY_MS,
+            initialIntroActive = !reducedMotion,
+        )
+    }
 
-    LaunchedEffect(reducedMotion) {
+    val shouldAnimate = !reducedMotion && isActive && isResumed
+    LaunchedEffect(shouldAnimate, reducedMotion) {
         if (reducedMotion) {
-            introActive = false
+            animState.introActive = false
             return@LaunchedEffect
         }
+        if (!shouldAnimate) return@LaunchedEffect
         var lastNanos = 0L
         val maxIntroMs = ShimmerSpec.INTRO_DELAY_MS +
             ShimmerSpec.INTRO_REVEAL_DURATION_MS +
             ShimmerSpec.INTRO_IDLE_BLEND_DURATION_MS +
             ShimmerSpec.INTRO_STAGGER_MS * 16f
-        while (isActive) {
+        // Full display refresh during intro reveal; sleep cleanly between frames (~40 fps)
+        // afterward so Choreographer goes idle instead of polling every 120 Hz vsync.
+        while (this.isActive) {
             withFrameNanos { frameNanos ->
                 if (lastNanos == 0L) {
                     lastNanos = frameNanos
@@ -359,15 +404,19 @@ fun ShimmerWallpaper(
                 }
                 val dtSec = ((frameNanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.1f)
                 lastNanos = frameNanos
-                wavePhase = (wavePhase + dtSec * ShimmerSpec.PRIMARY_SPEED) % ShimmerSpec.FULL_CIRCLE
-                secondaryWavePhase =
-                    (secondaryWavePhase + dtSec * ShimmerSpec.SECONDARY_SPEED) % ShimmerSpec.FULL_CIRCLE
-                if (introActive) {
-                    introElapsedMs += dtSec * 1000f
-                    if (introElapsedMs >= maxIntroMs) {
-                        introActive = false
+                animState.wavePhase =
+                    (animState.wavePhase + dtSec * ShimmerSpec.PRIMARY_SPEED) % ShimmerSpec.FULL_CIRCLE
+                animState.secondaryWavePhase =
+                    (animState.secondaryWavePhase + dtSec * ShimmerSpec.SECONDARY_SPEED) % ShimmerSpec.FULL_CIRCLE
+                if (animState.introActive) {
+                    animState.introElapsedMs += dtSec * 1000f
+                    if (animState.introElapsedMs >= maxIntroMs) {
+                        animState.introActive = false
                     }
                 }
+            }
+            if (!animState.introActive) {
+                delay(20L)
             }
         }
     }
@@ -376,19 +425,13 @@ fun ShimmerWallpaper(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ShimmerAgslSurface(
                 isDark = isDark,
-                wavePhase = wavePhase,
-                secondaryWavePhase = secondaryWavePhase,
-                introActive = introActive,
-                introElapsedMs = introElapsedMs,
+                animState = animState,
                 modifier = Modifier.fillMaxSize(),
             )
         } else {
             ShimmerCanvasSurface(
                 isDark = isDark,
-                wavePhase = wavePhase,
-                secondaryWavePhase = secondaryWavePhase,
-                introActive = introActive,
-                introElapsedMs = introElapsedMs,
+                animState = animState,
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -399,10 +442,7 @@ fun ShimmerWallpaper(
 @Composable
 private fun ShimmerAgslSurface(
     isDark: Boolean,
-    wavePhase: Float,
-    secondaryWavePhase: Float,
-    introActive: Boolean,
-    introElapsedMs: Float,
+    animState: ShimmerAnimationState,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current.density.coerceAtLeast(1f)
@@ -438,10 +478,10 @@ private fun ShimmerAgslSurface(
         shader.setFloatUniform("uGradientTop", gradTop)
         shader.setFloatUniform("uGradientVerticalSpan", gradSpan)
         shader.setFloatUniform("uInverseGradientDenominator", invGradDenom)
-        shader.setFloatUniform("uWavePhase", wavePhase)
-        shader.setFloatUniform("uSecondaryWavePhase", secondaryWavePhase)
-        shader.setFloatUniform("uIntroActive", if (introActive) 1f else 0f)
-        shader.setFloatUniform("uIntroElapsed", introElapsedMs)
+        shader.setFloatUniform("uWavePhase", animState.wavePhase)
+        shader.setFloatUniform("uSecondaryWavePhase", animState.secondaryWavePhase)
+        shader.setFloatUniform("uIntroActive", if (animState.introActive) 1f else 0f)
+        shader.setFloatUniform("uIntroElapsed", animState.introElapsedMs)
         shader.setFloatUniform("uAlpha", if (isDark) ShimmerSpec.DARK_ALPHA else ShimmerSpec.LIGHT_ALPHA)
         shader.setFloatUniform("uIntroAlpha", if (isDark) ShimmerSpec.DARK_INTRO_ALPHA else ShimmerSpec.LIGHT_INTRO_ALPHA)
         shader.setFloatUniform("uStartColor", start.red, start.green, start.blue)
@@ -463,10 +503,7 @@ private fun ShimmerAgslSurface(
 @Composable
 private fun ShimmerCanvasSurface(
     isDark: Boolean,
-    wavePhase: Float,
-    secondaryWavePhase: Float,
-    introActive: Boolean,
-    introElapsedMs: Float,
+    animState: ShimmerAnimationState,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current.density.coerceAtLeast(1f)
@@ -474,10 +511,10 @@ private fun ShimmerCanvasSurface(
         drawShimmerFallbackStripes(
             isDark = isDark,
             density = density,
-            wavePhase = wavePhase,
-            secondaryWavePhase = secondaryWavePhase,
-            introActive = introActive,
-            introElapsedMs = introElapsedMs,
+            wavePhase = animState.wavePhase,
+            secondaryWavePhase = animState.secondaryWavePhase,
+            introActive = animState.introActive,
+            introElapsedMs = animState.introElapsedMs,
         )
     }
 }

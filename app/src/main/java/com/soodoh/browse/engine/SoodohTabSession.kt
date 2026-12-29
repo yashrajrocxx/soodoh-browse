@@ -107,6 +107,7 @@ class SoodohTabSession(
     private var pendingCosmeticRunnable: Runnable? = null
     private var cosmeticDocStartHandler: CefriumBrowser.ScriptHandler? = null
     private var cosmeticDocStartOrigin: String = ""
+    private var docStartCosmeticInstalled: Boolean = false
     private var attachedGestureManager: GestureListenerManager? = null
     private var attachedGestureListener: GestureStateListener? = null
     private var attachedWebContents: WebContents? = null
@@ -129,6 +130,8 @@ class SoodohTabSession(
     var onExtensionPopupClose: (() -> Unit)? = null
     private var popupBridgeHandler: CefriumBrowser.ScriptHandler? = null
     private var desktopViewportHandler: CefriumBrowser.ScriptHandler? = null
+    private var lastDesktopOverrideApplied: Boolean? = null
+    private var needsZoomReset: Boolean = false
     private var popupQueryAttached: Boolean = false
     private var pendingPopupBridgeJs: String? = null
     private var pendingPopupBridgeOrigin: String? = null
@@ -192,6 +195,7 @@ class SoodohTabSession(
         // Apply engine & performance flags immediately before first navigation
         b.setBackgroundColor(if (darkMode) cfg.darkSurfaceColor else cfg.lightSurfaceColor)
         b.setAdBlockEnabled(SoodohPreferences.adBlockEnabled.value && !RustAdBlockNative.isLibraryLoaded)
+        b.setCookieFilterEnabled(SoodohPreferences.blockThirdPartyCookies.value)
         b.setResourceInterceptor(SoodohEngine.resourceInterceptor)
         b.setDarkMode(darkMode)
         b.setJavaScriptEnabled(true)
@@ -202,8 +206,19 @@ class SoodohTabSession(
         b.setMediaSessionEnabled(true)
         b.setBackgroundMediaAllowed(true)
 
-        if (_state.value.desktopMode) {
+        val initialTargetUrl = pendingUrl ?: pendingRestore?.url ?: _state.value.url
+        val initialDesktop = if (desktopSiteKey(initialTargetUrl).isNotEmpty()) {
+            SoodohPreferences.resolveDesktopModeForUrl(initialTargetUrl)
+        } else {
+            _state.value.desktopMode
+        }
+        if (initialDesktop != _state.value.desktopMode) {
+            _state.update { it.copy(desktopMode = initialDesktop) }
+        }
+        if (initialDesktop) {
             applyDesktopOverrideOnBrowser(b, enabled = true)
+        } else {
+            lastDesktopOverrideApplied = false
         }
 
         wireClients(b)
@@ -272,6 +287,7 @@ class SoodohTabSession(
         runCatching {
             popup.setBackgroundColor(if (darkMode) cfg.darkSurfaceColor else cfg.lightSurfaceColor)
             popup.setAdBlockEnabled(SoodohPreferences.adBlockEnabled.value && !RustAdBlockNative.isLibraryLoaded)
+            popup.setCookieFilterEnabled(SoodohPreferences.blockThirdPartyCookies.value)
             popup.setResourceInterceptor(SoodohEngine.resourceInterceptor)
             popup.setDarkMode(darkMode)
             popup.setJavaScriptEnabled(true)
@@ -284,9 +300,20 @@ class SoodohTabSession(
         wireClients(popup)
         ensureScrollObserver(popup)
         val resolvedUrl = initialUrl.ifBlank { runCatching { popup.url }.getOrDefault("") }
+        val initialDesktop = if (desktopSiteKey(resolvedUrl).isNotEmpty()) {
+            SoodohPreferences.resolveDesktopModeForUrl(resolvedUrl)
+        } else {
+            SoodohPreferences.desktopSiteDefault.value
+        }
+        if (initialDesktop) {
+            runCatching { applyDesktopOverrideOnBrowser(popup, enabled = true) }
+        } else {
+            lastDesktopOverrideApplied = false
+        }
         _state.update {
             it.copy(
                 url = resolvedUrl.ifBlank { "about:blank" },
+                desktopMode = initialDesktop,
                 isLoading = true,
                 progress = 12,
                 isHibernated = false,
@@ -349,14 +376,36 @@ class SoodohTabSession(
             intent.component = null
             intent.selector = null
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_REQUIRE_NON_BROWSER)
+            }
 
             val launched = runCatching { activity.startActivity(intent); true }.getOrDefault(false)
             if (launched) return true
 
             val fallbackUrl = intent.getStringExtra("browser_fallback_url")
-            if (!fallbackUrl.isNullOrBlank()) {
+            if (!fallbackUrl.isNullOrBlank() &&
+                (fallbackUrl.startsWith("http://", ignoreCase = true) ||
+                    fallbackUrl.startsWith("https://", ignoreCase = true))
+            ) {
                 runOnMain { browser.loadUrl(fallbackUrl) }
                 return true
+            }
+            val dataUrl = intent.dataString
+            if (!dataUrl.isNullOrBlank() &&
+                (dataUrl.startsWith("http://", ignoreCase = true) ||
+                    dataUrl.startsWith("https://", ignoreCase = true))
+            ) {
+                runOnMain { browser.loadUrl(dataUrl) }
+                return true
+            }
+            val pkg = intent.`package`
+            if (!pkg.isNullOrBlank()) {
+                val marketIntent = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$pkg")).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                runCatching { activity.startActivity(marketIntent) }
             }
             return true
         }
@@ -364,6 +413,9 @@ class SoodohTabSession(
         val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
             addCategory(Intent.CATEGORY_BROWSABLE)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                addFlags(Intent.FLAG_ACTIVITY_REQUIRE_NON_BROWSER)
+            }
         }
         return runCatching { activity.startActivity(viewIntent); true }.getOrDefault(false)
     }
@@ -704,6 +756,7 @@ class SoodohTabSession(
         cosmeticDocStartHandler?.let { runCatching { it.remove() } }
         cosmeticDocStartHandler = null
         cosmeticDocStartOrigin = ""
+        docStartCosmeticInstalled = false
     }
 
     /** Installs a zero-flash document-start stylesheet script for the given origin via Cefrium 0.24.1. */
@@ -869,7 +922,16 @@ class SoodohTabSession(
         runCatching {
             cosmeticDocStartHandler = b.addDocumentStartJavaScript(script, setOf(origin))
             cosmeticDocStartOrigin = origin
+            docStartCosmeticInstalled = true
         }
+    }
+
+    private fun isCosmeticInjectedAtDocStart(url: String): Boolean {
+        if (!docStartCosmeticInstalled || cosmeticDocStartOrigin.isEmpty()) return false
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        val scheme = uri.scheme ?: return false
+        val host = uri.host ?: return false
+        return "$scheme://$host" == cosmeticDocStartOrigin
     }
 
     private fun applyCosmeticFiltering(b: CefriumBrowser, includeGenericScan: Boolean) {
@@ -877,9 +939,12 @@ class SoodohTabSession(
         val currentUrl = runCatching { b.url }.getOrNull().orEmpty()
         if (!currentUrl.startsWith("http://") && !currentUrl.startsWith("https://")) return
 
-        val script = AdBlockFilterManager.buildCosmeticScript(currentUrl)
-        if (!script.isNullOrEmpty()) {
-            runCatching { b.evaluateJavaScript(script) }
+        // Skip redundant evaluateJavaScript re-injection when document-start already applied this origin's sheet.
+        if (!isCosmeticInjectedAtDocStart(currentUrl)) {
+            val script = AdBlockFilterManager.buildCosmeticScript(currentUrl)
+            if (!script.isNullOrEmpty()) {
+                runCatching { b.evaluateJavaScript(script) }
+            }
         }
 
         if (!includeGenericScan) return
@@ -972,7 +1037,9 @@ class SoodohTabSession(
                     request: CefriumNavigationRequest,
                 ): Boolean {
                     if (!request.isForMainFrame) return false
-                    return handleExternalIntent(browser, request.url)
+                    if (handleExternalIntent(browser, request.url)) return true
+                    syncDesktopModeForUrl(request.url, browser)
+                    return false
                 }
 
                 override fun onUrlChanged(browser: CefriumBrowser, url: String) {
@@ -995,6 +1062,7 @@ class SoodohTabSession(
                         lastKnownMaxScrollYPx = 0
                     }
                     ensureScrollObserver(browser)
+                    syncDesktopModeForUrl(url, browser)
                     cancelPendingThemeExtractions()
                     installDocumentStartCosmetics(browser, url)
                     _state.update {
@@ -1050,6 +1118,9 @@ class SoodohTabSession(
                         maybeInjectChromeWebStoreButton(browser, url)
                         if (_state.value.desktopMode) {
                             runCatching { browser.setZoomLevel(computeDesktopZoomLevel()) }
+                        } else if (needsZoomReset) {
+                            needsZoomReset = false
+                            runCatching { browser.setZoomLevel(0.0) }
                         }
                     }
                 }
@@ -1379,12 +1450,30 @@ class SoodohTabSession(
     fun loadUrl(url: String, headers: Map<String, String>? = null) {
         val target = url.trim()
         if (target.isEmpty()) return
+        val desiredDesktop = if (desktopSiteKey(target).isNotEmpty()) {
+            SoodohPreferences.resolveDesktopModeForUrl(target)
+        } else {
+            _state.value.desktopMode
+        }
+        val desktopChanged = desiredDesktop != _state.value.desktopMode
         _state.update {
-            it.copy(url = target, lastError = null, lastErrorCode = 0, lastErrorUrl = null)
+            it.copy(
+                url = target,
+                desktopMode = desiredDesktop,
+                lastError = null,
+                lastErrorCode = 0,
+                lastErrorUrl = null,
+            )
+        }
+        if (desktopChanged) {
+            activeDelegate()?.onDesktopModeChanged(this, desiredDesktop)
         }
         val b = browser
         if (b != null) {
             runOnMain {
+                if (lastDesktopOverrideApplied != desiredDesktop) {
+                    applyDesktopOverrideOnBrowser(b, desiredDesktop)
+                }
                 if (headers.isNullOrEmpty()) b.loadUrl(target) else b.loadUrl(target, headers)
             }
         } else {
@@ -1603,6 +1692,10 @@ class SoodohTabSession(
         runOnMain { browser?.setAdBlockEnabled(enabled && !RustAdBlockNative.isLibraryLoaded) }
     }
 
+    internal fun applyCookieFilter(enabled: Boolean) {
+        runOnMain { browser?.setCookieFilterEnabled(enabled) }
+    }
+
     internal fun applyDarkMode(enabled: Boolean) {
         val cfg = SoodohEngine.config
         runOnMain {
@@ -1612,21 +1705,55 @@ class SoodohTabSession(
         }
     }
 
+    /**
+     * Resolves and applies the per-site desktop/mobile mode for [url] without triggering a reload.
+     * Used before main-frame navigations and on back/forward or restore transitions.
+     */
+    private fun syncDesktopModeForUrl(url: String, targetBrowser: CefriumBrowser? = browser) {
+        if (desktopSiteKey(url).isEmpty()) return
+        val desired = SoodohPreferences.resolveDesktopModeForUrl(url)
+        val stateChanged = desired != _state.value.desktopMode
+        val overrideChanged = targetBrowser != null && lastDesktopOverrideApplied != desired
+        if (!stateChanged && !overrideChanged) return
+        if (stateChanged) {
+            _state.update { it.copy(desktopMode = desired) }
+            activeDelegate()?.onDesktopModeChanged(this, desired)
+        }
+        if (targetBrowser != null && overrideChanged) {
+            runOnMain {
+                if (browser === targetBrowser && lastDesktopOverrideApplied != desired) {
+                    applyDesktopOverrideOnBrowser(targetBrowser, desired)
+                }
+            }
+        }
+    }
+
     fun applyDesktopMode(enabled: Boolean, reload: Boolean = true) {
+        val prevState = _state.value.desktopMode
         _state.update { it.copy(desktopMode = enabled) }
+        if (prevState != enabled) {
+            activeDelegate()?.onDesktopModeChanged(this, enabled)
+        }
         runOnMain {
             val b = browser ?: return@runOnMain
+            if (!reload && lastDesktopOverrideApplied == enabled) return@runOnMain
             val cur = runCatching { b.url }.getOrNull().orEmpty()
-            val rewritten = when {
-                enabled && cur.contains("://m.") -> cur.replaceFirst("://m.", "://www.")
-                enabled && cur.contains("://mobile.") -> cur.replaceFirst("://mobile.", "://")
-                !enabled && cur.contains("://www.youtube.com") -> cur.replaceFirst("://www.youtube.com", "://m.youtube.com")
-                else -> cur
-            }
+            val rewritten = if (enabled && reload) desktopRewriteUrl(cur) else cur
             val needsRewrite = reload && rewritten.isNotBlank() && rewritten != cur
-            applyDesktopOverrideOnBrowser(b, enabled, reloadOnChange = reload && !needsRewrite)
+            applyDesktopOverrideOnBrowser(b, enabled)
+            if (!reload) return@runOnMain
             if (needsRewrite) {
                 b.loadUrl(rewritten)
+            } else {
+                val wc = runCatching { webContentsMethod?.invoke(b) as? WebContents }.getOrNull()
+                val reloaded = runCatching {
+                    val nc = wc?.navigationController ?: return@runCatching false
+                    nc.reloadBypassingCache(true)
+                    true
+                }.getOrDefault(false)
+                if (!reloaded) {
+                    runCatching { b.reload() }
+                }
             }
         }
     }
@@ -1634,9 +1761,9 @@ class SoodohTabSession(
     private fun applyDesktopOverrideOnBrowser(
         b: CefriumBrowser,
         enabled: Boolean,
-        reloadOnChange: Boolean = false,
     ) {
         clearDesktopViewportScript()
+        val wc = runCatching { webContentsMethod?.invoke(b) as? WebContents }.getOrNull()
         if (enabled) {
             val crVer = runCatching { com.cefrium.Cefrium.getChromiumVersion() }.getOrNull()
                 ?.takeIf { it.isNotBlank() } ?: "158.0.0.0"
@@ -1644,6 +1771,9 @@ class SoodohTabSession(
             val ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$major.0.0.0 Safari/537.36"
             val meta = runCatching {
                 com.cefrium.CefriumUserAgentMetadata.Builder()
+                    .addBrand("Chromium", major)
+                    .addBrand("Google Chrome", major)
+                    .addBrand("Not_A Brand", "24")
                     .setPlatform("Linux")
                     .setPlatformVersion("6.6.0")
                     .setArchitecture("x86")
@@ -1651,6 +1781,7 @@ class SoodohTabSession(
                     .setModel("")
                     .setMobile(false)
                     .setFullVersion(crVer)
+                    .addFormFactor("Desktop")
                     .build()
             }.getOrNull()
             runCatching {
@@ -1660,36 +1791,29 @@ class SoodohTabSession(
                     b.setUserAgentOverride(ua)
                 }
             }
-            // Install document-start wide viewport meta BEFORE reload so responsive sites render desktop immediately.
+            // Install document-start wide viewport meta so responsive sites render desktop immediately.
             desktopViewportHandler = runCatching {
                 b.addDocumentStartJavaScript(DESKTOP_VIEWPORT_JS, setOf("*"))
             }.getOrNull()
-            // Drive Chromium's native NavigationController desktop-mode flag (same path as Chrome/Brave Android).
-            val wc = runCatching { webContentsMethod?.invoke(b) as? WebContents }.getOrNull()
-            val toggledNative = runCatching {
-                wc?.navigationController?.setUseDesktopUserAgent(true, reloadOnChange, false)
-                wc?.navigationController != null
-            }.getOrDefault(false)
-            // Scale CEF zoom out so responsive desktop layouts (>= 1024px) render cleanly on phone screens.
-            runCatching { b.setZoomLevel(computeDesktopZoomLevel()) }
-            if (reloadOnChange && !toggledNative) {
-                runCatching { b.reload() }
+            // Sync Chromium's native NavigationEntry flag without letting it skip/duplicate our reload.
+            runCatching {
+                wc?.navigationController?.setUseDesktopUserAgent(true, false, false)
             }
+            runCatching { b.setZoomLevel(computeDesktopZoomLevel()) }
+            needsZoomReset = false
+            lastDesktopOverrideApplied = true
         } else {
             runCatching {
                 b.setUserAgentOverride("", com.cefrium.CefriumUserAgentMetadata.engineDefault())
             }.onFailure {
                 runCatching { b.setUserAgentOverride("") }
             }
-            val wc = runCatching { webContentsMethod?.invoke(b) as? WebContents }.getOrNull()
-            val toggledNative = runCatching {
-                wc?.navigationController?.setUseDesktopUserAgent(false, reloadOnChange, false)
-                wc?.navigationController != null
-            }.getOrDefault(false)
-            runCatching { b.setZoomLevel(0.0) }
-            if (reloadOnChange && !toggledNative) {
-                runCatching { b.reload() }
+            runCatching {
+                wc?.navigationController?.setUseDesktopUserAgent(false, false, false)
             }
+            runCatching { b.setZoomLevel(0.0) }
+            needsZoomReset = true
+            lastDesktopOverrideApplied = false
         }
     }
 
@@ -1892,6 +2016,8 @@ class SoodohTabSession(
             lastBackgroundedAtMs = 0L
             clearPopupBridge()
             clearDesktopViewportScript()
+            lastDesktopOverrideApplied = null
+            needsZoomReset = false
             clearDocStartCosmeticScript()
             _state.update { it.copy(url = url ?: it.url, isHibernated = true, isLoading = false) }
             runCatching {
@@ -1920,6 +2046,8 @@ class SoodohTabSession(
             attachedActivity = null
             clearPopupBridge()
             clearDesktopViewportScript()
+            lastDesktopOverrideApplied = null
+            needsZoomReset = false
             clearDocStartCosmeticScript()
             cancelPendingThemeExtractions()
             detachScrollObserver()
@@ -1958,6 +2086,7 @@ class SoodohTabSession(
 
         private const val DESKTOP_VIEWPORT_JS = """
             (function() {
+              if (window.top !== window) return;
               if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
               function applyViewport() {
                 var head = document.head || document.documentElement;

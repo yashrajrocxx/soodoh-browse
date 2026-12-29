@@ -3,9 +3,11 @@ package com.soodoh.browse.engine
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import com.cefrium.Cefrium
 import com.cefrium.CefriumBrowser
 import com.cefrium.CefriumProfile
@@ -29,6 +31,7 @@ data class EngineDiagnostics(
     val activeRenderers: Int,
     val zeroFrameRenderers: Int,
     val totalRenderFrames: Int,
+    val prefStatus: Map<String, Boolean> = emptyMap(),
 )
 
 /**
@@ -114,17 +117,26 @@ object SoodohEngine {
     @Volatile
     private var stagedCleanupScheduled = false
 
+    private const val PRECONNECT_THROTTLE_MS = 15_000L
+    private const val MAX_PRECONNECT_CACHE = 64
+
+    @Volatile
+    private var appContextRef: WeakReference<Context>? = null
+
+    private val preconnectTimestamps = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val _prefStatus = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
     @Volatile
     var activeSession: WeakReference<SoodohTabSession>? = null
         private set
 
-    /**
-     * Zero-blocking startup warm-up called from [android.app.Application.onCreate].
-     * Applies pre-init Cefrium flags and initializes preferences without
-     * blocking the main thread on full Chromium startup.
-     */
+    fun prefSupportSnapshot(): Map<String, Boolean> = _prefStatus.toMap()
+
+    fun isSafeBrowsingSupported(): Boolean? = _prefStatus["safebrowsing.enabled"]
+
     fun warmUp(context: Context, engineConfig: SoodohEngineConfig = SoodohEngineConfig.forDevice(context)) {
         val appCtx = context.applicationContext
+        appContextRef = WeakReference(appCtx)
         config = engineConfig
         FaviconCache.init(appCtx)
         SoodohPreferences.init(appCtx)
@@ -218,13 +230,21 @@ object SoodohEngine {
                     runCatching { Cefrium.setSecureDns(cfg.secureDnsMode, cfg.secureDnsTemplate) }
                     val acceptLangs = buildSystemAcceptLanguages(appCtx)
                     activeAcceptLanguages = acceptLangs
-                    runCatching {
-                        val defaultProfile = CefriumProfile.getDefault()
-                        defaultProfile.setWebRtcIpHandlingPolicy(cfg.webRtcIpPolicy)
-                        defaultProfile.setAcceptLanguages(acceptLangs)
-                        defaultProfile.setAdBlockExceptions(SoodohPreferences.shieldDisabledHosts.value)
-                        defaultProfile.registerContentServer(SoodohContentServer.ORIGIN, SoodohContentServer)
+                    val defaultProfile = runCatching { CefriumProfile.getDefault() }
+                        .onFailure { Log.w("SoodohEngine", "getDefault profile failed", it) }
+                        .getOrNull()
+                    if (defaultProfile != null) {
+                        runCatching { defaultProfile.setWebRtcIpHandlingPolicy(cfg.webRtcIpPolicy) }
+                            .onFailure { Log.w("SoodohEngine", "setWebRtcIpHandlingPolicy failed", it) }
+                        runCatching { defaultProfile.setAcceptLanguages(acceptLangs) }
+                            .onFailure { Log.w("SoodohEngine", "setAcceptLanguages failed", it) }
+                        runCatching { defaultProfile.setAdBlockExceptions(SoodohPreferences.shieldDisabledHosts.value) }
+                            .onFailure { Log.w("SoodohEngine", "setAdBlockExceptions failed", it) }
+                        runCatching { defaultProfile.registerContentServer(SoodohContentServer.ORIGIN, SoodohContentServer) }
+                            .onFailure { Log.w("SoodohEngine", "registerContentServer failed", it) }
                     }
+                    runCatching { applyEngineProfilePreferences() }
+                        .onFailure { Log.w("SoodohEngine", "applyEngineProfilePreferences failed", it) }
                     SoodohDownloadManager.attachProfileObserverIfReady()
                     ExtensionsManager.refresh()
                     postInitConfigured = true
@@ -267,15 +287,26 @@ object SoodohEngine {
      * Schedules lazy Chromium initialization on the main-thread idle queue after the first UI frame
      * has rendered so Speed Dial launches instantaneously while the first site tap feels instant.
      */
-    fun scheduleIdleWarmUp(context: Context, delayMs: Long = 260L) {
-        if (Cefrium.isInitialized()) return
+    fun scheduleIdleWarmUp(
+        context: Context,
+        delayMs: Long = 260L,
+        onReady: (() -> Unit)? = null,
+    ) {
+        if (Cefrium.isInitialized()) {
+            onReady?.invoke()
+            return
+        }
         val appCtx = context.applicationContext
         mainHandler.postDelayed({
-            if (Cefrium.isInitialized()) return@postDelayed
+            if (Cefrium.isInitialized()) {
+                onReady?.invoke()
+                return@postDelayed
+            }
             Looper.myQueue().addIdleHandler {
                 if (!Cefrium.isInitialized()) {
                     ensureInitialized(appCtx)
                 }
+                onReady?.invoke()
                 false
             }
         }, delayMs)
@@ -291,11 +322,14 @@ object SoodohEngine {
         if (private && Cefrium.isInitialized() && !incognitoConfigured) {
             synchronized(this) {
                 if (!incognitoConfigured) {
-                    runCatching {
-                        profile.setWebRtcIpHandlingPolicy(config.webRtcIpPolicy)
-                        profile.setAcceptLanguages(activeAcceptLanguages)
-                        profile.registerContentServer(SoodohContentServer.ORIGIN, SoodohContentServer)
-                    }
+                    runCatching { profile.setWebRtcIpHandlingPolicy(config.webRtcIpPolicy) }
+                        .onFailure { Log.w("SoodohEngine", "incognito setWebRtcIpHandlingPolicy failed", it) }
+                    runCatching { profile.setAcceptLanguages(activeAcceptLanguages) }
+                        .onFailure { Log.w("SoodohEngine", "incognito setAcceptLanguages failed", it) }
+                    runCatching { profile.registerContentServer(SoodohContentServer.ORIGIN, SoodohContentServer) }
+                        .onFailure { Log.w("SoodohEngine", "incognito registerContentServer failed", it) }
+                    runCatching { applyEngineProfilePreferences() }
+                        .onFailure { Log.w("SoodohEngine", "incognito applyEngineProfilePreferences failed", it) }
                     incognitoConfigured = true
                 }
             }
@@ -338,10 +372,164 @@ object SoodohEngine {
         }
     }
 
+    private fun applyEngineProfilePreferences() {
+        val chromeProfile = runCatching {
+            val pmClass = Class.forName("org.chromium.chrome.browser.profiles.ProfileManager")
+            pmClass.getMethod("getLastUsedRegularProfile").invoke(null)
+        }.getOrNull()
+        val prefService = if (chromeProfile != null) {
+            runCatching {
+                val upClass = Class.forName("org.chromium.components.user_prefs.UserPrefs")
+                val handleClass = Class.forName("org.chromium.content_public.browser.BrowserContextHandle")
+                upClass.getMethod("get", handleClass).invoke(null, chromeProfile)
+            }.getOrNull()
+        } else {
+            null
+        }
+        applyBoolPref(prefService, "async_dns.enabled", true)
+        applyPreloadingPrefsInternal(chromeProfile, prefService)
+        applySafeBrowsingPrefsInternal(chromeProfile, prefService)
+    }
+
+    private fun applyBoolPref(prefService: Any?, key: String, value: Boolean): Boolean {
+        if (prefService == null) {
+            _prefStatus[key] = false
+            return false
+        }
+        val ok = runCatching {
+            val psClass = prefService.javaClass
+            val has = psClass.getMethod("hasPrefPath", String::class.java).invoke(prefService, key) as? Boolean ?: false
+            if (!has) return@runCatching false
+            psClass.getMethod("setBoolean", String::class.java, Boolean::class.javaPrimitiveType)
+                .invoke(prefService, key, value)
+            val readBack = psClass.getMethod("getBoolean", String::class.java).invoke(prefService, key) as? Boolean
+            readBack == value
+        }.getOrDefault(false)
+        _prefStatus[key] = ok
+        Log.d("SoodohEngine", "pref($key=$value) -> $ok")
+        return ok
+    }
+
+    private fun applyIntPref(prefService: Any?, key: String, value: Int): Boolean {
+        if (prefService == null) {
+            _prefStatus[key] = false
+            return false
+        }
+        val ok = runCatching {
+            val psClass = prefService.javaClass
+            val has = psClass.getMethod("hasPrefPath", String::class.java).invoke(prefService, key) as? Boolean ?: false
+            if (!has) return@runCatching false
+            psClass.getMethod("setInteger", String::class.java, Int::class.javaPrimitiveType)
+                .invoke(prefService, key, value)
+            val readBack = psClass.getMethod("getInteger", String::class.java).invoke(prefService, key) as? Int
+            readBack == value
+        }.getOrDefault(false)
+        _prefStatus[key] = ok
+        Log.d("SoodohEngine", "pref($key=$value) -> $ok")
+        return ok
+    }
+
+    private fun applyPreloadingPrefsInternal(chromeProfile: Any?, prefService: Any?) {
+        val mode = SoodohPreferences.preloadPagesMode.value
+        val enabled = mode != PreloadPagesMode.OFF
+        val bridgeOk = if (chromeProfile != null) {
+            runCatching {
+                val profileClass = Class.forName("org.chromium.chrome.browser.profiles.Profile")
+                val bridgeClass = Class.forName("org.chromium.chrome.browser.prefetch.settings.PreloadPagesSettingsBridge")
+                bridgeClass.getMethod("setState", profileClass, Int::class.javaPrimitiveType)
+                    .invoke(null, chromeProfile, mode.preloadPagesState)
+                val readBack = bridgeClass.getMethod("getState", profileClass)
+                    .invoke(null, chromeProfile) as? Int
+                readBack == mode.preloadPagesState
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+        val intPrefOk = applyIntPref(prefService, "net.network_prediction_options", mode.networkPredictionOption)
+        _prefStatus["net.network_prediction_options"] = bridgeOk || intPrefOk
+        applyBoolPref(prefService, "preloading.prefetch_with_service_worker_enabled", enabled)
+        applyBoolPref(prefService, "worker.service_worker_auto_preload_enabled", enabled)
+    }
+
+    private fun applySafeBrowsingPrefsInternal(chromeProfile: Any?, prefService: Any?) {
+        val mode = SoodohPreferences.safeBrowsingMode.value
+        val enabled = mode != SafeBrowsingMode.OFF
+        val enhanced = mode == SafeBrowsingMode.ENHANCED
+        val bridgeOk = if (chromeProfile != null) {
+            runCatching {
+                val profileClass = Class.forName("org.chromium.chrome.browser.profiles.Profile")
+                val sbClass = Class.forName("org.chromium.chrome.browser.safe_browsing.SafeBrowsingBridge")
+                val bridge = sbClass.getConstructor(profileClass).newInstance(chromeProfile)
+                sbClass.getMethod("setSafeBrowsingState", Int::class.javaPrimitiveType)
+                    .invoke(bridge, mode.safeBrowsingState)
+                val readBack = sbClass.getMethod("getSafeBrowsingState").invoke(bridge) as? Int
+                readBack == mode.safeBrowsingState
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+        val boolOk = applyBoolPref(prefService, "safebrowsing.enabled", enabled)
+        applyBoolPref(prefService, "safebrowsing.enhanced", enhanced)
+        _prefStatus["safebrowsing.enabled"] = bridgeOk || boolOk
+    }
+
+    fun applyPreloadingPrefs() {
+        if (!Cefrium.isInitialized()) return
+        runCatching {
+            val chromeProfile = Class.forName("org.chromium.chrome.browser.profiles.ProfileManager")
+                .getMethod("getLastUsedRegularProfile").invoke(null)
+            val prefService = if (chromeProfile != null) {
+                runCatching {
+                    val handleClass = Class.forName("org.chromium.content_public.browser.BrowserContextHandle")
+                    Class.forName("org.chromium.components.user_prefs.UserPrefs")
+                        .getMethod("get", handleClass).invoke(null, chromeProfile)
+                }.getOrNull()
+            } else null
+            applyPreloadingPrefsInternal(chromeProfile, prefService)
+        }
+    }
+
+    fun applySafeBrowsingPrefs() {
+        if (!Cefrium.isInitialized()) return
+        runCatching {
+            val chromeProfile = Class.forName("org.chromium.chrome.browser.profiles.ProfileManager")
+                .getMethod("getLastUsedRegularProfile").invoke(null)
+            val prefService = if (chromeProfile != null) {
+                runCatching {
+                    val handleClass = Class.forName("org.chromium.content_public.browser.BrowserContextHandle")
+                    Class.forName("org.chromium.components.user_prefs.UserPrefs")
+                        .getMethod("get", handleClass).invoke(null, chromeProfile)
+                }.getOrNull()
+            } else null
+            applySafeBrowsingPrefsInternal(chromeProfile, prefService)
+        }
+    }
+
+    private fun isDataSaverRestricted(): Boolean {
+        val ctx = appContextRef?.get() ?: return false
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        return cm.isActiveNetworkMetered &&
+            cm.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+    }
+
     fun preconnect(url: String) {
         if (!Cefrium.isInitialized() || url.isBlank()) return
+        val mode = SoodohPreferences.preloadPagesMode.value
+        if (mode == PreloadPagesMode.OFF) return
+        if (mode == PreloadPagesMode.STANDARD && isDataSaverRestricted()) return
         val target = if (url.contains("://")) url else "https://$url"
-        runCatching { CefriumProfile.getDefault().preconnect(target) }
+        if (!target.startsWith("http://") && !target.startsWith("https://")) return
+        val schemeEnd = target.indexOf("://")
+        val pathStart = target.indexOf('/', schemeEnd + 3)
+        val origin = if (pathStart > 0) target.substring(0, pathStart) else target
+        val now = SystemClock.elapsedRealtime()
+        val prev = preconnectTimestamps[origin]
+        if (prev != null && (now - prev) < PRECONNECT_THROTTLE_MS) return
+        if (preconnectTimestamps.size >= MAX_PRECONNECT_CACHE) {
+            preconnectTimestamps.clear()
+        }
+        preconnectTimestamps[origin] = now
+        runCatching { CefriumProfile.getDefault().preconnect(origin) }
     }
 
     /** Clears all cookies for the default or incognito profile and flushes cookie storage. */
@@ -588,7 +776,20 @@ object SoodohEngine {
     }
 
     fun applyGlobalDesktopMode(enabled: Boolean) {
-        synchronized(liveSessions) { liveSessions.toList() }.forEach { it.applyDesktopMode(enabled) }
+        synchronized(liveSessions) { liveSessions.toList() }.forEach { session ->
+            val currentUrl = session.state.value.url
+            val resolved = if (desktopSiteKey(currentUrl).isNotEmpty()) {
+                SoodohPreferences.resolveDesktopModeForUrl(currentUrl)
+            } else {
+                enabled
+            }
+            val changed = session.state.value.desktopMode != resolved
+            session.applyDesktopMode(resolved, reload = changed && desktopSiteKey(currentUrl).isNotEmpty())
+        }
+    }
+
+    fun applyGlobalCookieFilter(enabled: Boolean) {
+        synchronized(liveSessions) { liveSessions.toList() }.forEach { it.applyCookieFilter(enabled) }
     }
 
     fun dispatchActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean =
@@ -604,13 +805,14 @@ object SoodohEngine {
     fun diagnostics(): EngineDiagnostics {
         val initialized = Cefrium.isInitialized()
         return EngineDiagnostics(
-            cefriumVersion = runCatching { Cefrium.getVersion() }.getOrDefault("0.23.0"),
+            cefriumVersion = runCatching { Cefrium.getVersion() }.getOrDefault("0.24.1"),
             chromiumVersion = runCatching { Cefrium.getChromiumVersion() }.getOrDefault("158.0.8127.18"),
             isInitialized = initialized,
             liveBrowsers = if (initialized) runCatching { CefriumBrowser.liveBrowserCount() }.getOrDefault(0) else 0,
             activeRenderers = if (initialized) runCatching { CefriumBrowser.activeRenderProcessCount() }.getOrDefault(0) else 0,
             zeroFrameRenderers = if (initialized) runCatching { CefriumBrowser.zeroFrameRenderProcessCount() }.getOrDefault(0) else 0,
             totalRenderFrames = if (initialized) runCatching { CefriumBrowser.totalRenderFrameHostCount() }.getOrDefault(0) else 0,
+            prefStatus = prefSupportSnapshot(),
         )
     }
 

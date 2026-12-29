@@ -24,6 +24,40 @@ enum class TabHibernationTimeout(
     }
 }
 
+enum class PreloadPagesMode(
+    val key: String,
+    val label: String,
+    /** Chromium `PreloadPagesState`: 0=NO_PRELOADING, 1=STANDARD_PRELOADING, 2=EXTENDED_PRELOADING. */
+    val preloadPagesState: Int,
+    /** Chromium `net.network_prediction_options`: 0=ALWAYS, 1=WIFI_ONLY, 2=NEVER. */
+    val networkPredictionOption: Int,
+) {
+    OFF("off", "Off", 0, 2),
+    STANDARD("standard", "Standard", 1, 1),
+    EXTENDED("extended", "Extended", 2, 0);
+
+    companion object {
+        fun fromKey(key: String?): PreloadPagesMode =
+            entries.firstOrNull { it.key == key } ?: EXTENDED
+    }
+}
+
+enum class SafeBrowsingMode(
+    val key: String,
+    val label: String,
+    /** Chromium `SafeBrowsingState`: 0=NO_SAFE_BROWSING, 1=STANDARD_PROTECTION, 2=ENHANCED_PROTECTION. */
+    val safeBrowsingState: Int,
+) {
+    OFF("off", "Off", 0),
+    STANDARD("standard", "Standard", 1),
+    ENHANCED("enhanced", "Enhanced", 2);
+
+    companion object {
+        fun fromKey(key: String?): SafeBrowsingMode =
+            entries.firstOrNull { it.key == key } ?: STANDARD
+    }
+}
+
 /**
  * Device-local engine preferences for Soodoh Browser.
  * Dark mode for websites inherits the system `prefers-color-scheme` when unset (`null`).
@@ -34,7 +68,11 @@ object SoodohPreferences {
     private const val KEY_BLOCK_3P_COOKIES = "block_third_party_cookies"
     private const val KEY_DARK_MODE_WEB = "dark_mode_websites"
     private const val KEY_DESKTOP_DEFAULT = "desktop_site_default"
+    private const val KEY_DESKTOP_ENABLED_HOSTS = "desktop_enabled_hosts"
+    private const val KEY_DESKTOP_DISABLED_HOSTS = "desktop_disabled_hosts"
     private const val KEY_TAB_HIBERNATION_TIMEOUT = "tab_hibernation_timeout"
+    private const val KEY_PRELOAD_PAGES_MODE = "preload_pages_mode"
+    private const val KEY_SAFE_BROWSING_MODE = "safe_browsing_mode"
     private const val KEY_SHIELD_DISABLED_HOSTS = "shield_disabled_hosts"
     private const val KEY_PINNED_EXTENSIONS = "pinned_extension_ids"
 
@@ -54,8 +92,20 @@ object SoodohPreferences {
     private val _desktopSiteDefault = MutableStateFlow(false)
     val desktopSiteDefault: StateFlow<Boolean> = _desktopSiteDefault.asStateFlow()
 
+    private val _desktopEnabledHosts = MutableStateFlow<Set<String>>(emptySet())
+    val desktopEnabledHosts: StateFlow<Set<String>> = _desktopEnabledHosts.asStateFlow()
+
+    private val _desktopDisabledHosts = MutableStateFlow<Set<String>>(emptySet())
+    val desktopDisabledHosts: StateFlow<Set<String>> = _desktopDisabledHosts.asStateFlow()
+
     private val _tabHibernationTimeout = MutableStateFlow(TabHibernationTimeout.TEN_MINUTES)
     val tabHibernationTimeout: StateFlow<TabHibernationTimeout> = _tabHibernationTimeout.asStateFlow()
+
+    private val _preloadPagesMode = MutableStateFlow(PreloadPagesMode.EXTENDED)
+    val preloadPagesMode: StateFlow<PreloadPagesMode> = _preloadPagesMode.asStateFlow()
+
+    private val _safeBrowsingMode = MutableStateFlow(SafeBrowsingMode.STANDARD)
+    val safeBrowsingMode: StateFlow<SafeBrowsingMode> = _safeBrowsingMode.asStateFlow()
 
     private val _shieldDisabledHosts = MutableStateFlow<Set<String>>(emptySet())
     val shieldDisabledHosts: StateFlow<Set<String>> = _shieldDisabledHosts.asStateFlow()
@@ -77,8 +127,22 @@ object SoodohPreferences {
                 null
             }
             _desktopSiteDefault.value = sp.getBoolean(KEY_DESKTOP_DEFAULT, false)
+            _desktopEnabledHosts.value = sp.getStringSet(KEY_DESKTOP_ENABLED_HOSTS, emptySet())
+                ?.map(::desktopSiteKey)
+                ?.filter { it.isNotBlank() }
+                ?.toSet()
+                .orEmpty()
+            _desktopDisabledHosts.value = sp.getStringSet(KEY_DESKTOP_DISABLED_HOSTS, emptySet())
+                ?.map(::desktopSiteKey)
+                ?.filter { it.isNotBlank() }
+                ?.toSet()
+                .orEmpty()
             _tabHibernationTimeout.value =
                 TabHibernationTimeout.fromKey(sp.getString(KEY_TAB_HIBERNATION_TIMEOUT, null))
+            _preloadPagesMode.value =
+                PreloadPagesMode.fromKey(sp.getString(KEY_PRELOAD_PAGES_MODE, null))
+            _safeBrowsingMode.value =
+                SafeBrowsingMode.fromKey(sp.getString(KEY_SAFE_BROWSING_MODE, null))
             _shieldDisabledHosts.value = sp.getStringSet(KEY_SHIELD_DISABLED_HOSTS, emptySet())
                 ?.map { it.lowercase() }
                 ?.filter { it.isNotBlank() }
@@ -115,10 +179,52 @@ object SoodohPreferences {
 
     fun isShieldDisabledForHost(hostOrUrl: String): Boolean {
         val disabled = _shieldDisabledHosts.value
-        if (disabled.isEmpty() || hostOrUrl.isBlank()) return false
-        val host = extractCleanHost(hostOrUrl).lowercase()
-        if (host.isEmpty()) return false
-        return disabled.any { host == it || host.endsWith(".$it") }
+        if (disabled.isEmpty() || hostOrUrl.isEmpty()) return false
+        return matchesHostSetFast(hostOrUrl, disabled)
+    }
+
+    /**
+     * Zero-`Uri.parse`, allocation-light host check used on Chromium's network thread.
+     * Matches exact normalized host (ignoring leading `www.`/`m.`) and parent domains.
+     */
+    private fun matchesHostSetFast(raw: String, hosts: Set<String>): Boolean {
+        val len = raw.length
+        if (len == 0) return false
+        val schemeIdx = raw.indexOf("://")
+        var start = if (schemeIdx >= 0) schemeIdx + 3 else 0
+        var end = len
+        for (i in start until len) {
+            val c = raw[i]
+            if (c == '/' || c == '?' || c == '#' || c == ':') {
+                end = i
+                break
+            }
+        }
+        if (end <= start) return false
+        // Strip leading www. or m. without allocating when possible.
+        if (end - start > 4 &&
+            raw.regionMatches(start, "www.", 0, 4, ignoreCase = true)
+        ) {
+            start += 4
+        } else if (end - start > 2 &&
+            raw.regionMatches(start, "m.", 0, 2, ignoreCase = true)
+        ) {
+            start += 2
+        }
+        val hostLen = end - start
+        if (hostLen <= 0) return false
+        for (entry in hosts) {
+            val eLen = entry.length
+            if (eLen == 0 || eLen > hostLen) continue
+            if (eLen == hostLen) {
+                if (raw.regionMatches(start, entry, 0, eLen, ignoreCase = true)) return true
+            } else if (raw[end - eLen - 1] == '.' &&
+                raw.regionMatches(end - eLen, entry, 0, eLen, ignoreCase = true)
+            ) {
+                return true
+            }
+        }
+        return false
     }
 
     fun toggleShieldForHost(context: Context, hostOrUrl: String): Boolean {
@@ -156,6 +262,23 @@ object SoodohPreferences {
         if (_blockThirdPartyCookies.value == enabled) return
         prefs?.edit()?.putBoolean(KEY_BLOCK_3P_COOKIES, enabled)?.apply()
         _blockThirdPartyCookies.value = enabled
+        SoodohEngine.applyGlobalCookieFilter(enabled)
+    }
+
+    fun setPreloadPagesMode(context: Context, mode: PreloadPagesMode) {
+        init(context)
+        if (_preloadPagesMode.value == mode) return
+        prefs?.edit()?.putString(KEY_PRELOAD_PAGES_MODE, mode.key)?.apply()
+        _preloadPagesMode.value = mode
+        SoodohEngine.applyPreloadingPrefs()
+    }
+
+    fun setSafeBrowsingMode(context: Context, mode: SafeBrowsingMode) {
+        init(context)
+        if (_safeBrowsingMode.value == mode) return
+        prefs?.edit()?.putString(KEY_SAFE_BROWSING_MODE, mode.key)?.apply()
+        _safeBrowsingMode.value = mode
+        SoodohEngine.applySafeBrowsingPrefs()
     }
 
     fun setDarkModeWebsites(context: Context, enabled: Boolean?) {
@@ -166,6 +289,70 @@ object SoodohPreferences {
         }?.apply()
         _darkModeWebsites.value = enabled
         SoodohEngine.applyGlobalDarkMode(enabled ?: isSystemDark(context))
+    }
+
+    /**
+     * Resolves whether [urlOrHost] should use Desktop mode, checking per-site overrides
+     * first and falling back to [desktopSiteDefault] (mobile-first `false` by default).
+     */
+    fun resolveDesktopModeForUrl(urlOrHost: String): Boolean {
+        val key = desktopSiteKey(urlOrHost)
+        if (key.isEmpty()) return _desktopSiteDefault.value
+        return when {
+            key in _desktopEnabledHosts.value -> true
+            key in _desktopDisabledHosts.value -> false
+            else -> _desktopSiteDefault.value
+        }
+    }
+
+    /** True if the user saved an explicit desktop/mobile choice for [urlOrHost]. */
+    fun hasDesktopSiteOverride(urlOrHost: String): Boolean {
+        val key = desktopSiteKey(urlOrHost)
+        if (key.isEmpty()) return false
+        return key in _desktopEnabledHosts.value || key in _desktopDisabledHosts.value
+    }
+
+    /**
+     * Persists the user's desktop/mobile choice for [urlOrHost].
+     * When the choice matches [desktopSiteDefault], the per-site override is cleared so
+     * future changes to the global default apply naturally (matching Chromium Android).
+     */
+    fun setDesktopModeForSite(context: Context, urlOrHost: String, desktop: Boolean) {
+        init(context)
+        val key = desktopSiteKey(urlOrHost)
+        if (key.isEmpty()) return
+        val defaultDesktop = _desktopSiteDefault.value
+        val curEnabled = _desktopEnabledHosts.value
+        val curDisabled = _desktopDisabledHosts.value
+        val nextEnabled = when {
+            desktop == defaultDesktop -> curEnabled - key
+            desktop -> curEnabled + key
+            else -> curEnabled - key
+        }
+        val nextDisabled = when {
+            desktop == defaultDesktop -> curDisabled - key
+            !desktop -> curDisabled + key
+            else -> curDisabled - key
+        }
+        if (nextEnabled == curEnabled && nextDisabled == curDisabled) return
+        _desktopEnabledHosts.value = nextEnabled
+        _desktopDisabledHosts.value = nextDisabled
+        prefs?.edit()
+            ?.putStringSet(KEY_DESKTOP_ENABLED_HOSTS, nextEnabled)
+            ?.putStringSet(KEY_DESKTOP_DISABLED_HOSTS, nextDisabled)
+            ?.apply()
+    }
+
+    fun clearDesktopSiteOverrides(context: Context) {
+        init(context)
+        if (_desktopEnabledHosts.value.isEmpty() && _desktopDisabledHosts.value.isEmpty()) return
+        _desktopEnabledHosts.value = emptySet()
+        _desktopDisabledHosts.value = emptySet()
+        prefs?.edit()
+            ?.remove(KEY_DESKTOP_ENABLED_HOSTS)
+            ?.remove(KEY_DESKTOP_DISABLED_HOSTS)
+            ?.apply()
+        SoodohEngine.applyGlobalDesktopMode(_desktopSiteDefault.value)
     }
 
     fun setDesktopSiteDefault(context: Context, enabled: Boolean) {

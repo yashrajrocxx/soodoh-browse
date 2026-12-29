@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.soodoh.browse.engine.DownloadEvent
 import com.soodoh.browse.engine.SoodohEngine
+import com.soodoh.browse.engine.SoodohPreferences
+import com.soodoh.browse.engine.desktopSiteKey
 import com.soodoh.browse.engine.encodeQueryParam
 import com.soodoh.browse.engine.extractCleanHost
 import com.soodoh.browse.engine.fetchLiveSuggestions
@@ -146,6 +148,7 @@ class BrowserStore(
             )
         }
         refreshSuggestions(prefill, null, immediate = true)
+        SoodohEngine.preconnect("https://${current.settings.searchEngine.domain}")
     }
 
     fun closeSearch() {
@@ -234,7 +237,17 @@ class BrowserStore(
                 )
             } else emptyList()
 
-            _state.update { it.copy(suggestions = (primaryRow + localMatches).distinctBy { s -> s.targetUrl }) }
+            val mergedInitial = (primaryRow + localMatches).distinctBy { s -> s.targetUrl }
+            _state.update { it.copy(suggestions = mergedInitial) }
+            // Speculatively preconnect the top matching destination (or top 2 in Extended mode).
+            val preloadMode = SoodohPreferences.preloadPagesMode.value
+            if (preloadMode != com.soodoh.browse.engine.PreloadPagesMode.OFF) {
+                val limit = if (preloadMode == com.soodoh.browse.engine.PreloadPagesMode.EXTENDED) 2 else 1
+                mergedInitial
+                    .filter { it.targetUrl.startsWith("http://") || it.targetUrl.startsWith("https://") }
+                    .take(limit)
+                    .forEach { SoodohEngine.preconnect(it.targetUrl) }
+            }
 
             if (!current.settings.searchSuggestionsEnabled || trimmed.length < 2) return@launch
             if (!immediate) delay(200L)
@@ -330,6 +343,7 @@ class BrowserStore(
             domain = domain,
             isLoading = true,
             loadProgress = 0.08f,
+            isDesktopMode = SoodohPreferences.resolveDesktopModeForUrl(normalized),
             isSecure = normalized.startsWith("https://"),
             lastActiveTimestampMs = System.currentTimeMillis(),
             error = null,
@@ -377,6 +391,11 @@ class BrowserStore(
             val nextFwd = canGoForward ?: current.canGoForward
             val nextSecure = nextUrl.startsWith("https://")
             val urlChanged = url != null && url != current.url && url.startsWith("http")
+            val nextDesktop = if (urlChanged && desktopSiteKey(nextUrl).isNotEmpty()) {
+                SoodohPreferences.resolveDesktopModeForUrl(nextUrl)
+            } else {
+                current.isDesktopMode
+            }
 
             if (!urlChanged &&
                 nextTitle == current.title &&
@@ -385,6 +404,7 @@ class BrowserStore(
                 nextLoading == current.isLoading &&
                 nextBack == current.canGoBack &&
                 nextFwd == current.canGoForward &&
+                nextDesktop == current.isDesktopMode &&
                 nextSecure == current.isSecure &&
                 error == current.error
             ) {
@@ -405,6 +425,7 @@ class BrowserStore(
                         isLoading = nextLoading,
                         canGoBack = nextBack,
                         canGoForward = nextFwd,
+                        isDesktopMode = nextDesktop,
                         isSecure = nextSecure,
                         error = error,
                         lastActiveTimestampMs = System.currentTimeMillis(),
@@ -545,6 +566,7 @@ class BrowserStore(
                     domain = domain,
                     isLoading = true,
                     loadProgress = 0.08f,
+                    isDesktopMode = SoodohPreferences.resolveDesktopModeForUrl(norm),
                     isSecure = norm.startsWith("https://"),
                     navVersion = 1,
                     isPrivate = isPrivate,
@@ -1134,14 +1156,18 @@ class BrowserStore(
 
     fun toggleDesktopMode(reload: Boolean = true) {
         val active = _state.value.activeTab
-        val next = !active.isDesktopMode
+        setActiveTabDesktopMode(!active.isDesktopMode, reload = reload)
+    }
+
+    fun setActiveTabDesktopMode(desktop: Boolean, reload: Boolean = true) {
+        val active = _state.value.activeTab
         _state.update { state ->
             state.copy(
                 activePanel = OverlayPanel.NONE,
                 tabs = state.tabs.map {
                     if (it.id == active.id) {
                         it.copy(
-                            isDesktopMode = next,
+                            isDesktopMode = desktop,
                             reloadNonce = if (reload) it.reloadNonce + 1 else it.reloadNonce,
                         )
                     } else {
@@ -1151,6 +1177,42 @@ class BrowserStore(
             )
         }
         persist()
+    }
+
+    fun setTabDesktopMode(tabId: String, desktop: Boolean) {
+        var changed = false
+        _state.update { state ->
+            val current = state.tabs.firstOrNull { it.id == tabId } ?: return@update state
+            if (current.isDesktopMode == desktop) return@update state
+            changed = true
+            state.copy(
+                tabs = state.tabs.map {
+                    if (it.id == tabId) it.copy(isDesktopMode = desktop) else it
+                },
+            )
+        }
+        if (changed) persist()
+    }
+
+    fun syncDesktopModesWithPreferences() {
+        var changed = false
+        _state.update { state ->
+            val nextTabs = state.tabs.map { tab ->
+                val resolved = if (desktopSiteKey(tab.url).isNotEmpty()) {
+                    SoodohPreferences.resolveDesktopModeForUrl(tab.url)
+                } else {
+                    SoodohPreferences.desktopSiteDefault.value
+                }
+                if (tab.isDesktopMode != resolved) {
+                    changed = true
+                    tab.copy(isDesktopMode = resolved)
+                } else {
+                    tab
+                }
+            }
+            if (changed) state.copy(tabs = nextTabs) else state
+        }
+        if (changed) persist()
     }
 
     fun toggleBookmarkActive() {
@@ -1850,7 +1912,11 @@ class BrowserStore(
                         title = o.optString("title").ifBlank { "New Tab" },
                         url = url,
                         domain = o.optString("domain").ifBlank { extractCleanHost(url) },
-                        isDesktopMode = o.optBoolean("isDesktop", false),
+                        isDesktopMode = if (desktopSiteKey(url).isNotEmpty()) {
+                            SoodohPreferences.resolveDesktopModeForUrl(url)
+                        } else {
+                            o.optBoolean("isDesktop", false)
+                        },
                         isSecure = url.startsWith("https://"),
                         lastActiveTimestampMs = o.optLong("ts", System.currentTimeMillis()),
                         isPrivate = o.optBoolean("isPrivate", false),

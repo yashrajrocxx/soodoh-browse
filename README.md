@@ -6,7 +6,7 @@
     pure <strong>Jetpack Compose</strong> UI, and native Rust <strong>adblock-rust</strong> content blocking.
   </p>
   <p>
-    <strong>v0.4-beta</strong> &middot; Android 10+ (<code>arm64-v8a</code>) &middot; Zero Android <code>WebView</code>
+    <strong>v0.5-beta</strong> &middot; Android 10+ (<code>arm64-v8a</code>) &middot; Zero Android <code>WebView</code>
   </p>
 </div>
 
@@ -15,6 +15,23 @@
 ## Engine Note
 
 `soodoh-browse` runs a **full Chromium 158 rendering engine** embedded through **Cefrium 0.24.1** (`minSdk 29`, `targetSdk 37`, `arm64-v8a` only). It does **not** use Gecko and does **not** use Android System `WebView`.
+
+## What's New in v0.5-beta
+
+### Redesigned Settings
+* Replaced the long single-scroll settings wall with a clean, single-screen category hub (**Personalize**, **Browsing & shield**, **System**) with live summaries of your active choices.
+* Added smooth horizontal slide transitions into focused nested sub-pages (**Appearance**, **Search & homepage**, **Privacy & shield**, **Tabs & performance**, **Data & storage**), with hardware and gesture Back stepping cleanly back to the Settings home first.
+
+### Smoother Animations & Lower Idle Battery/GPU Use
+* Moved button press scales, bottom sheet drags, dropdown blooms, tab switcher swipes, segmented control thumbs, switches, and Speed Dial drag-and-drop offsets into Compose draw/layout phases so they run without recomposing the UI tree on every frame.
+* Paused the Home shimmer wallpaper and digital clock ticker whenever Home is covered by a webpage, tab switcher, settings, extensions, or backgrounded — bringing idle frame rendering on overlays down to 0 frames.
+* Paced the ambient Home shimmer wave cleanly after its full-refresh intro reveal, cutting idle GPU work in half while keeping the exact visual look.
+* Fixed the snap-back flash when swiping bottom sheets down to dismiss, added velocity flick dismissal to every sheet, and removed per-move drag jitter on the address sheet.
+
+### Link Redirects & Engine Reliability
+* Fixed `intent://` self-redirect loops on Android 11+ using `FLAG_ACTIVITY_REQUIRE_NON_BROWSER`, restricted `browser_fallback_url` to safe `http(s)` links, and added clean in-tab `http(s)` and Play Store fallbacks when a native app isn't installed.
+* Scoped `$removeparam` URL rewrites strictly to `GET`/`HEAD` requests so OAuth callbacks, logins, and `POST` checkout redirects are never disrupted.
+* Fixed extension (`chrome-extension://`) and internal (`soodoh://`) tab URL syncing, cached native `adblock-rust` readiness to avoid redundant JNI/lock overhead on every subresource, and isolated Cefrium profile preference setup so live engine diagnostics in About always report accurately.
 
 ## What's New in v0.4-beta
 
@@ -231,5 +248,5 @@ Prebuilt `arm64-v8a` beta APKs are published on [GitHub Releases](https://github
 
 ## Versioning & License
 
-Current release: **`v0.4-beta`** (`versionCode 105`).
+Current release: **`v0.5-beta`** (`versionCode 106`).
 The native Rust ad-block bridge (`native-adblock/`) uses `adblock-rust` under **MPL-2.0**.

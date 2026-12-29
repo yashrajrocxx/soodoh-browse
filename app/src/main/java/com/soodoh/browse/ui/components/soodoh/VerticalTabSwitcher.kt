@@ -463,9 +463,6 @@ private fun TabGridCard(
     val dismissThresholdPx = with(density) { 88.dp.toPx() }
     val flyOutPx = with(density) { 260.dp.toPx() }
 
-    val effectiveX = if (dragging) rawDx else settleX.value
-    val dragFraction = (abs(effectiveX) / flyOutPx).coerceIn(0f, 1f)
-
     val previewTint = remember(tab.domain, tab.themeColor, tab.isPrivate, tab.isNewTab, colors.bgInputSoft, colors.isLight) {
         when {
             tab.themeColor != null -> lerp(colors.bgCard, Color(tab.themeColor), if (colors.isLight) 0.14f else 0.24f)
@@ -501,6 +498,8 @@ private fun TabGridCard(
             .fillMaxWidth()
             .height(148.dp)
             .graphicsLayer {
+                val effectiveX = if (dragging) rawDx else settleX.value
+                val dragFraction = (abs(effectiveX) / flyOutPx).coerceIn(0f, 1f)
                 translationX = effectiveX
                 rotationZ = (effectiveX / flyOutPx) * 4.5f
                 alpha = (1f - dragFraction * 0.85f).coerceIn(0f, 1f)

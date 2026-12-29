@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -45,8 +46,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
@@ -210,12 +212,12 @@ fun TopTabBar(
     }
     val canScrollBack by remember { derivedStateOf { listState.canScrollBackward } }
     val canScrollFwd by remember { derivedStateOf { listState.canScrollForward } }
-    val leftFadeAlpha by animateFloatAsState(
+    val leftFadeAlphaState = animateFloatAsState(
         targetValue = if (canScrollBack) 1f else 0f,
         animationSpec = tween(160),
         label = "top_tab_left_fade",
     )
-    val rightFadeAlpha by animateFloatAsState(
+    val rightFadeAlphaState = animateFloatAsState(
         targetValue = if (canScrollFwd) 1f else 0f,
         animationSpec = tween(160),
         label = "top_tab_right_fade",
@@ -236,11 +238,12 @@ fun TopTabBar(
         }
     }
 
-    val animatedProgress by animateFloatAsState(
+    val animatedProgressState = animateFloatAsState(
         targetValue = if (activeTabLoading) activeTabProgress.coerceIn(0.06f, 0.98f) else 0f,
         animationSpec = SoodohMotion.snappySpring(),
         label = "top_load_progress",
     )
+    val showProgressBar by remember { derivedStateOf { animatedProgressState.value > 0.01f } }
 
     Column(
         modifier = modifier
@@ -261,9 +264,18 @@ fun TopTabBar(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
-                    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                    .graphicsLayer {
+                        val needsFade = leftFadeAlphaState.value > 0.01f || rightFadeAlphaState.value > 0.01f
+                        compositingStrategy = if (needsFade) {
+                            CompositingStrategy.Offscreen
+                        } else {
+                            CompositingStrategy.Auto
+                        }
+                    }
                     .drawWithContent {
                         drawContent()
+                        val leftFadeAlpha = leftFadeAlphaState.value
+                        val rightFadeAlpha = rightFadeAlphaState.value
                         if (leftFadeAlpha > 0.01f && size.width > leftFadePx) {
                             drawRect(
                                 brush = Brush.horizontalGradient(
@@ -351,7 +363,7 @@ fun TopTabBar(
             val plusShape = remember { RoundedCornerShape(SoodohRadii.Button) }
             val plusInteraction = remember { MutableInteractionSource() }
             val plusPressed by plusInteraction.collectIsPressedAsState()
-            val plusElev by animateDpAsState(
+            val plusElevState = animateDpAsState(
                 targetValue = (if (plusPressed) 1.dp else 3.dp) * palette.shadowScale,
                 animationSpec = SoodohMotion.snappySpring(),
                 label = "plus_elev",
@@ -375,18 +387,13 @@ fun TopTabBar(
                 modifier = Modifier
                     .size(32.dp)
                     .soodohPress(plusInteraction, targetScale = 0.92f)
-                    .then(
-                        if (plusElev > 0.dp) {
-                            Modifier.shadow(
-                                elevation = plusElev,
-                                shape = plusShape,
-                                ambientColor = colors.shadowAmbient,
-                                spotColor = colors.shadowSpot,
-                            )
-                        } else {
-                            Modifier
-                        },
-                    )
+                    .graphicsLayer {
+                        shadowElevation = plusElevState.value.toPx().coerceAtLeast(0f)
+                        shape = plusShape
+                        clip = false
+                        ambientShadowColor = colors.shadowAmbient
+                        spotShadowColor = colors.shadowSpot
+                    }
                     .clip(plusShape)
                     .background(plusBg)
                     .border(SoodohMetrics.Hairline, plusBorder, plusShape)
@@ -412,23 +419,31 @@ fun TopTabBar(
             }
         }
 
-        // Ultra-slim loading progress bar pinned cleanly right on top of the viewport gap
-        if (animatedProgress > 0.01f) {
-            Box(
+        // Ultra-slim loading progress bar pinned cleanly right on top of the viewport gap (draw-phase only)
+        if (showProgressBar) {
+            val trackColor = palette.progressTrack
+            val fillColor = colors.brand500
+            Spacer(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp)
                     .height(SoodohMetrics.ProgressBarHeight)
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(palette.progressTrack),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(animatedProgress)
-                        .fillMaxHeight()
-                        .background(colors.brand500),
-                )
-            }
+                    .drawBehind {
+                        val p = animatedProgressState.value.coerceIn(0f, 1f)
+                        val radius = CornerRadius(2.dp.toPx(), 2.dp.toPx())
+                        drawRoundRect(
+                            color = trackColor,
+                            cornerRadius = radius,
+                        )
+                        if (p > 0.001f) {
+                            drawRoundRect(
+                                color = fillColor,
+                                size = Size(size.width * p, size.height),
+                                cornerRadius = radius,
+                            )
+                        }
+                    },
+            )
         }
     }
 }
@@ -469,14 +484,11 @@ private fun TopTabChip(
     var closing by remember(tab.id) { mutableStateOf(false) }
     val closeThresholdPx = with(density) { 22.dp.toPx() }
     val dismissDistancePx = with(density) { 48.dp.toPx() }
-    val pressScale by animateFloatAsState(
+    val pressScaleState = animateFloatAsState(
         targetValue = if (pressed && !isDragging) 0.94f else 1f,
         animationSpec = SoodohMotion.snappySpring(),
         label = "tab_chip_press",
     )
-
-    val effectiveDragY = if (isDragging) rawDragY else settleY.value
-    val dragProgress = (abs(effectiveDragY) / dismissDistancePx).coerceIn(0f, 1f)
 
     // Adaptive surface tokens blended smoothly with the active site backdrop
     val bgColor by animateColorAsState(
@@ -502,7 +514,7 @@ private fun TopTabChip(
         animationSpec = tween(240, easing = SoodohMotion.SheetEasing),
         label = "tab_chip_text",
     )
-    val elevation by animateDpAsState(
+    val elevationState = animateDpAsState(
         targetValue = (when {
             menuExpanded -> 5.dp
             pressed -> 1.dp
@@ -544,24 +556,19 @@ private fun TopTabChip(
             .then(sizeModifier)
             .height(32.dp)
             .graphicsLayer {
+                val effectiveDragY = if (isDragging) rawDragY else settleY.value
+                val dragProgress = (abs(effectiveDragY) / dismissDistancePx).coerceIn(0f, 1f)
                 translationY = effectiveDragY
                 alpha = (1f - dragProgress * 0.85f).coerceIn(0f, 1f)
-                val s = (1f - dragProgress * 0.14f) * pressScale
+                val s = (1f - dragProgress * 0.14f) * pressScaleState.value
                 scaleX = s
                 scaleY = s
+                shadowElevation = elevationState.value.toPx().coerceAtLeast(0f)
+                shape = chipShape
+                clip = false
+                ambientShadowColor = colors.shadowAmbient
+                spotShadowColor = colors.shadowSpot
             }
-            .then(
-                if (elevation > 0.dp) {
-                    Modifier.shadow(
-                        elevation = elevation,
-                        shape = chipShape,
-                        ambientColor = colors.shadowAmbient,
-                        spotColor = colors.shadowSpot,
-                    )
-                } else {
-                    Modifier
-                },
-            )
             .clip(chipShape)
             .background(bgColor)
             .border(

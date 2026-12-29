@@ -1,5 +1,6 @@
 package com.soodoh.browse.ui.components.soodoh
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -7,9 +8,12 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -48,9 +52,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -60,11 +66,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.soodoh.browse.BuildConfig
+import com.soodoh.browse.engine.PreloadPagesMode
+import com.soodoh.browse.engine.SafeBrowsingMode
 import com.soodoh.browse.engine.SoodohEngine
 import com.soodoh.browse.engine.TabHibernationTimeout
-import androidx.compose.foundation.Image
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import com.soodoh.browse.state.AutoArchivePolicy
 import com.soodoh.browse.state.BrowserSettings
 import com.soodoh.browse.state.HomepageWallpaper
@@ -76,18 +81,25 @@ import com.soodoh.browse.ui.icons.PixelIcons
 import com.soodoh.browse.ui.motion.SoodohMotion
 import com.soodoh.browse.ui.theme.Soodoh
 import com.soodoh.browse.ui.theme.SoodohMetrics
-import com.soodoh.browse.ui.theme.SoodohRadii
 import com.soodoh.browse.ui.theme.SoodohType
 import com.soodoh.browse.ui.theme.ThemePreference
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
+private enum class SettingsPage(val title: String) {
+    HOME("Settings"),
+    APPEARANCE("Appearance"),
+    SEARCH("Search & homepage"),
+    PRIVACY("Privacy & shield"),
+    TABS("Tabs & performance"),
+    STORAGE("Data & storage"),
+}
+
 /**
- * Full-screen editorial Soodoh Settings screen:
- *  - Calm grouped card layout with crisp icon-leading rows
- *  - Smooth sliding-thumb segmented controls for Theme, Tab Bar, Search Engine,
- *    Tab Hibernation, and Auto-Archive
- *  - Live Cefrium engine diagnostics card & clean Privacy/Shield section
+ * Minimal, nested Soodoh Settings screen:
+ *  - Clean single-screen category hub with live current-value previews
+ *  - Smooth directional slide transitions into focused nested sub-pages
+ *  - Hardware/gesture Back pops nested sub-pages before dismissing Settings
  */
 @Composable
 fun SettingsDialog(
@@ -95,7 +107,11 @@ fun SettingsDialog(
     settings: BrowserSettings,
     archivedCount: Int,
     hibernationTimeout: TabHibernationTimeout,
+    preloadPagesMode: PreloadPagesMode = PreloadPagesMode.EXTENDED,
+    safeBrowsingMode: SafeBrowsingMode = SafeBrowsingMode.STANDARD,
+    safeBrowsingSupported: Boolean? = null,
     desktopSiteDefault: Boolean,
+    desktopOverrideCount: Int = 0,
     isDarkTheme: Boolean = false,
     onDismiss: () -> Unit,
     onThemeChange: (ThemePreference) -> Unit,
@@ -110,7 +126,10 @@ fun SettingsDialog(
     onSearchEngineChange: (SearchEngine) -> Unit,
     onAutoArchiveChange: (AutoArchivePolicy) -> Unit,
     onHibernationTimeoutChange: (TabHibernationTimeout) -> Unit,
+    onPreloadPagesModeChange: (PreloadPagesMode) -> Unit = {},
+    onSafeBrowsingModeChange: (SafeBrowsingMode) -> Unit = {},
     onDesktopSiteDefaultChange: (Boolean) -> Unit,
+    onClearDesktopOverrides: () -> Unit = {},
     onSearchSuggestionsChange: (Boolean) -> Unit,
     onHomepageChange: (String) -> Unit,
     onBlockAdsChange: (Boolean) -> Unit,
@@ -122,6 +141,7 @@ fun SettingsDialog(
     onClearData: () -> Unit,
 ) {
     val colors = Soodoh.colors
+    var activePage by remember { mutableStateOf(SettingsPage.HOME) }
     var homepageDraft by remember(settings.homepageUrl) { mutableStateOf(settings.homepageUrl) }
     var homepageSaved by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
@@ -129,8 +149,15 @@ fun SettingsDialog(
 
     LaunchedEffect(visible) {
         if (!visible) {
+            activePage = SettingsPage.HOME
             confirmClear = false
             homepageSaved = false
+            clearedInline = false
+        }
+    }
+    LaunchedEffect(activePage) {
+        if (activePage != SettingsPage.STORAGE) {
+            confirmClear = false
             clearedInline = false
         }
     }
@@ -147,6 +174,10 @@ fun SettingsDialog(
         }
     }
 
+    BackHandler(enabled = visible && activePage != SettingsPage.HOME) {
+        activePage = SettingsPage.HOME
+    }
+
     AnimatedVisibility(
         visible = visible,
         enter = fadeIn(tween(170, easing = SoodohMotion.SheetEasing)) +
@@ -155,6 +186,8 @@ fun SettingsDialog(
             slideOutVertically(SoodohMotion.sheetEase(160)) { it / 16 },
         modifier = Modifier.fillMaxSize(),
     ) {
+        val diag = remember(visible) { SoodohEngine.diagnostics() }
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -170,7 +203,7 @@ fun SettingsDialog(
                 .testTag("settings_dialog"),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            // Calm open header (no harsh divider line)
+            // Calm open header — adapts title and Back action to nested sub-pages
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -181,485 +214,667 @@ fun SettingsDialog(
             ) {
                 TactileIconButton(
                     icon = PixelIcons.ArrowLeft,
-                    contentDescription = "Back",
+                    contentDescription = if (activePage == SettingsPage.HOME) "Back" else "Back to Settings",
                     variant = TactileButtonVariant.Soft,
-                    onClick = onDismiss,
+                    onClick = {
+                        if (activePage == SettingsPage.HOME) onDismiss() else activePage = SettingsPage.HOME
+                    },
                     iconSize = 15.dp,
                     visualSize = 36.dp,
                 )
-                BasicText(
-                    text = "Settings",
-                    style = SoodohType.Heading.copy(color = colors.textDefault),
+                AnimatedContent(
+                    targetState = activePage.title,
+                    transitionSpec = {
+                        fadeIn(tween(140, easing = SoodohMotion.SheetEasing)) togetherWith
+                            fadeOut(tween(100, easing = SoodohMotion.SheetEasing))
+                    },
                     modifier = Modifier.weight(1f),
-                )
-                SoodohLogo(markSize = 24.dp, showWordmark = false)
+                    label = "settings_header_title",
+                ) { titleText ->
+                    BasicText(
+                        text = titleText,
+                        style = SoodohType.Heading.copy(color = colors.textDefault),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (activePage == SettingsPage.HOME) {
+                    SoodohLogo(markSize = 24.dp, showWordmark = false)
+                }
             }
 
-            Column(
+            AnimatedContent(
+                targetState = activePage,
+                transitionSpec = {
+                    val goingDeeper = targetState != SettingsPage.HOME
+                    val enterOffset: (Int) -> Int = if (goingDeeper) { { it / 6 } } else { { -it / 6 } }
+                    val exitOffset: (Int) -> Int = if (goingDeeper) { { -it / 10 } } else { { it / 10 } }
+                    (fadeIn(tween(170, easing = SoodohMotion.SheetEasing)) +
+                        slideInHorizontally(tween(210, easing = SoodohMotion.SheetEasing), enterOffset)) togetherWith
+                        (fadeOut(tween(120, easing = SoodohMotion.SheetEasing)) +
+                            slideOutHorizontally(tween(150, easing = SoodohMotion.SheetEasing), exitOffset))
+                },
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .widthIn(max = 640.dp)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(24.dp),
-            ) {
-                // APPEARANCE
-                SettingsSection("Appearance") {
-                    GroupedSettingsCard {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(18.dp),
-                        ) {
-                            ControlBlock(label = "Theme") {
-                                SlidingSegmentedControl(
-                                    options = ThemePreference.entries.map { it.label },
-                                    selectedIndex = ThemePreference.entries.indexOf(settings.themePreference),
-                                    tagPrefix = "settings_theme",
-                                    onSelect = { onThemeChange(ThemePreference.entries[it]) },
-                                )
+                    .widthIn(max = 640.dp),
+                label = "settings_nested_page",
+            ) { page ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(20.dp),
+                ) {
+                    when (page) {
+                        SettingsPage.HOME -> {
+                            val appearanceSummary = "${settings.themePreference.label} · ${settings.homepageWallpaper.label}"
+                            val searchSummary = if (settings.homepageUrl.isBlank()) {
+                                "${settings.searchEngine.label} · Speed Dial"
+                            } else {
+                                "${settings.searchEngine.label} · Custom home"
                             }
-                            ControlBlock(label = "Top tab bar") {
-                                SlidingSegmentedControl(
-                                    options = TabBarStyle.entries.map { it.label },
-                                    selectedIndex = TabBarStyle.entries.indexOf(settings.tabBarStyle),
-                                    tagPrefix = "settings_tab_bar",
-                                    onSelect = { onTabBarStyleChange(TabBarStyle.entries[it]) },
-                                )
+                            val shieldSummary = if (settings.blockAdsAndTrackers) {
+                                "Shield on · ${safeBrowsingMode.label}"
+                            } else {
+                                "Shield off · ${safeBrowsingMode.label}"
                             }
-                            ControlBlock(label = "Homepage background") {
-                                WallpaperPickerRow(
-                                    selected = settings.homepageWallpaper,
-                                    photoPath = settings.homepageWallpaperPhotoPath,
-                                    isDark = isDarkTheme,
-                                    onSelect = { choice ->
-                                        if (choice == HomepageWallpaper.PHOTO) {
-                                            onPickWallpaperPhoto()
-                                        } else {
-                                            onWallpaperChange(choice)
-                                        }
-                                    },
-                                    onRemovePhoto = onRemoveWallpaperPhoto,
-                                )
+                            val hibShort = when (hibernationTimeout) {
+                                TabHibernationTimeout.FIVE_MINUTES -> "5m"
+                                TabHibernationTimeout.TEN_MINUTES -> "10m"
+                                TabHibernationTimeout.TWENTY_MINUTES -> "20m"
+                                TabHibernationTimeout.ONE_DAY -> "1d"
+                                TabHibernationTimeout.SEVEN_DAYS -> "7d"
                             }
-                            ControlBlock(label = "Speed Dial layout") {
-                                SlidingSegmentedControl(
-                                    options = SpeedDialLayout.entries.map { it.label },
-                                    selectedIndex = SpeedDialLayout.entries.indexOf(settings.speedDialLayout),
-                                    tagPrefix = "settings_sd_layout",
-                                    onSelect = { onSpeedDialLayoutChange(SpeedDialLayout.entries[it]) },
-                                )
+                            val tabsSummary = "${preloadPagesMode.label} · $hibShort sleep"
+
+                            SettingsSection("Personalize") {
+                                GroupedSettingsCard {
+                                    SettingsNavRow(
+                                        icon = PixelIcons.Grid,
+                                        title = "Appearance",
+                                        subtitle = appearanceSummary,
+                                        onClick = { activePage = SettingsPage.APPEARANCE },
+                                        testTag = "settings_nav_appearance",
+                                    )
+                                    SettingsRowDivider()
+                                    SettingsNavRow(
+                                        icon = PixelIcons.Search,
+                                        title = "Search & homepage",
+                                        subtitle = searchSummary,
+                                        onClick = { activePage = SettingsPage.SEARCH },
+                                        testTag = "settings_nav_search",
+                                    )
+                                    SettingsRowDivider()
+                                    SettingsNavRow(
+                                        icon = PixelIcons.Plus,
+                                        title = "Extensions",
+                                        subtitle = "Manifest V3 .zip or .crx add-ons",
+                                        onClick = onOpenExtensions,
+                                        testTag = "settings_nav_extensions",
+                                    )
+                                }
                             }
-                            if (settings.speedDialLayout == SpeedDialLayout.GRID) {
-                                ControlBlock(label = "Grid columns") {
-                                    val cols = listOf(3, 4, 5)
-                                    SlidingSegmentedControl(
-                                        options = cols.map { "$it cols" },
-                                        selectedIndex = cols.indexOf(settings.speedDialColumns).coerceAtLeast(0),
-                                        tagPrefix = "settings_sd_cols",
-                                        onSelect = { onSpeedDialColumnsChange(cols[it]) },
+
+                            SettingsSection("Browsing & shield") {
+                                GroupedSettingsCard {
+                                    SettingsNavRow(
+                                        icon = PixelIcons.Shield,
+                                        title = "Privacy & shield",
+                                        subtitle = shieldSummary,
+                                        onClick = { activePage = SettingsPage.PRIVACY },
+                                        testTag = "settings_nav_privacy",
+                                    )
+                                    SettingsRowDivider()
+                                    SettingsNavRow(
+                                        icon = PixelIcons.Tabs,
+                                        title = "Tabs & performance",
+                                        subtitle = tabsSummary,
+                                        trailingValue = if (archivedCount > 0) "$archivedCount" else null,
+                                        onClick = { activePage = SettingsPage.TABS },
+                                        testTag = "settings_nav_tabs",
+                                    )
+                                }
+                            }
+
+                            SettingsSection("System") {
+                                GroupedSettingsCard {
+                                    SettingsNavRow(
+                                        icon = PixelIcons.Trash,
+                                        title = "Data & storage",
+                                        subtitle = "History, cookies, cache & favicons",
+                                        onClick = { activePage = SettingsPage.STORAGE },
+                                        testTag = "settings_nav_storage",
+                                    )
+                                    SettingsRowDivider()
+                                    SettingsNavRow(
+                                        icon = PixelIcons.Zap,
+                                        title = "About Soodoh",
+                                        subtitle = "Chromium ${diag.chromiumVersion.substringBefore('.')} · Cefrium ${diag.cefriumVersion}",
+                                        trailingValue = "v${BuildConfig.VERSION_NAME}",
+                                        onClick = onOpenAbout,
+                                        testTag = "settings_nav_about",
                                     )
                                 }
                             }
                         }
-                        if (settings.speedDialLayout == SpeedDialLayout.GRID) {
-                            SettingsFullDivider()
-                            SettingsToggleRow(
-                                icon = PixelIcons.Grid,
-                                title = "Show shortcut titles",
-                                subtitle = "Display site names below Speed Dial icons",
-                                checked = settings.showSpeedDialTitles,
-                                onToggle = { onShowSpeedDialTitlesChange(!settings.showSpeedDialTitles) },
-                            )
-                        }
-                    }
-                }
 
-                // EXTENSIONS
-                SettingsSection("Extensions") {
-                    GroupedSettingsCard {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 56.dp)
-                                .clickable(onClick = onOpenExtensions)
-                                .padding(horizontal = 16.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            SettingsIconWell(PixelIcons.Grid)
-                            Column(modifier = Modifier.weight(1f)) {
-                                BasicText(
-                                    text = "Manage extensions",
-                                    style = SoodohType.Body.copy(
-                                        color = colors.textDefault,
-                                        fontWeight = FontWeight.Medium,
-                                    ),
-                                )
-                                BasicText(
-                                    text = "Install Manifest V3 .zip or .crx extensions",
-                                    style = SoodohType.Caption.copy(color = colors.textMuted),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            SoodohIcon(
-                                imageVector = PixelIcons.ChevronRight,
-                                contentDescription = null,
-                                tint = colors.textMuted,
-                                modifier = Modifier.size(14.dp),
-                            )
-                        }
-                    }
-                }
-
-                // SEARCH & HOMEPAGE
-                SettingsSection("Search & homepage") {
-                    GroupedSettingsCard {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(16.dp),
-                        ) {
-                            ControlBlock(label = "Search engine") {
-                                SlidingSegmentedControl(
-                                    options = SearchEngine.entries.map { it.label },
-                                    selectedIndex = SearchEngine.entries.indexOf(settings.searchEngine),
-                                    tagPrefix = "settings_engine",
-                                    onSelect = { onSearchEngineChange(SearchEngine.entries[it]) },
-                                )
-                            }
-                            ControlBlock(label = "Homepage") {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    SoodohInputField(
-                                        value = homepageDraft,
-                                        placeholder = "Speed Dial (default)",
-                                        onValueChange = { homepageDraft = it },
-                                        modifier = Modifier.weight(1f),
-                                        onImeAction = {
-                                            onHomepageChange(homepageDraft.trim())
-                                            homepageSaved = true
-                                        },
-                                    )
-                                    TactileLabelButton(
-                                        label = if (homepageSaved) "Saved" else "Save",
-                                        leadingIcon = if (homepageSaved) PixelIcons.Check else null,
-                                        variant = TactileButtonVariant.Primary,
-                                        size = TactileButtonSize.Compact,
-                                        onClick = {
-                                            onHomepageChange(homepageDraft.trim())
-                                            homepageSaved = true
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                        SettingsFullDivider()
-                        SettingsToggleRow(
-                            icon = PixelIcons.Search,
-                            title = "Live search suggestions",
-                            subtitle = "Autocomplete from your selected engine",
-                            checked = settings.searchSuggestionsEnabled,
-                            onToggle = { onSearchSuggestionsChange(!settings.searchSuggestionsEnabled) },
-                        )
-                    }
-                }
-
-                // PRIVACY & SHIELD
-                SettingsSection("Privacy & shield") {
-                    GroupedSettingsCard {
-                        SettingsToggleRow(
-                            icon = PixelIcons.Shield,
-                            title = "Block ads & trackers",
-                            subtitle = "adblock-rust · network & cosmetic shields",
-                            checked = settings.blockAdsAndTrackers,
-                            onToggle = { onBlockAdsChange(!settings.blockAdsAndTrackers) },
-                        )
-                        SettingsRowDivider()
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 58.dp)
-                                .clickable(onClick = onOpenFilterLists)
-                                .padding(horizontal = 16.dp, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            SettingsIconWell(PixelIcons.Tabs)
-                            Column(modifier = Modifier.weight(1f)) {
-                                BasicText(
-                                    text = "Filter lists & rules",
-                                    style = SoodohType.Body.copy(
-                                        color = colors.textDefault,
-                                        fontWeight = FontWeight.Medium,
-                                    ),
-                                )
-                                BasicText(
-                                    text = "EasyList, uBlock, AdGuard Mobile, custom URLs",
-                                    style = SoodohType.Caption.copy(color = colors.textMuted),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            SoodohIcon(
-                                imageVector = PixelIcons.ChevronRight,
-                                contentDescription = null,
-                                tint = colors.textMuted,
-                                modifier = Modifier.size(14.dp),
-                            )
-                        }
-                        SettingsRowDivider()
-                        SettingsToggleRow(
-                            icon = PixelIcons.Globe,
-                            title = "Strip tracking links",
-                            subtitle = "Remove utm_*, fbclid, gclid when copying or sharing",
-                            checked = settings.stripTrackingLinks,
-                            onToggle = { onStripTrackingChange(!settings.stripTrackingLinks) },
-                        )
-                        SettingsRowDivider()
-                        SettingsToggleRow(
-                            icon = PixelIcons.Lock,
-                            title = "Block third-party cookies",
-                            subtitle = "Prevent cross-site cookie tracking across tabs",
-                            checked = settings.blockThirdPartyCookies,
-                            onToggle = { onBlockCookiesChange(!settings.blockThirdPartyCookies) },
-                        )
-                    }
-                }
-
-                // TABS & PERFORMANCE
-                SettingsSection("Tabs & performance") {
-                    GroupedSettingsCard {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(16.dp),
-                        ) {
-                            ControlBlock(label = "Tab hibernation timeout") {
-                                SlidingSegmentedControl(
-                                    options = TabHibernationTimeout.entries.map {
-                                        when (it) {
-                                            TabHibernationTimeout.FIVE_MINUTES -> "5m"
-                                            TabHibernationTimeout.TEN_MINUTES -> "10m"
-                                            TabHibernationTimeout.TWENTY_MINUTES -> "20m"
-                                            TabHibernationTimeout.ONE_DAY -> "1d"
-                                            TabHibernationTimeout.SEVEN_DAYS -> "7d"
-                                        }
-                                    },
-                                    selectedIndex = TabHibernationTimeout.entries.indexOf(hibernationTimeout),
-                                    tagPrefix = "settings_hibernation",
-                                    onSelect = { onHibernationTimeoutChange(TabHibernationTimeout.entries[it]) },
-                                )
-                            }
-                            ControlBlock(label = "Auto-archive inactive tabs") {
-                                SlidingSegmentedControl(
-                                    options = AutoArchivePolicy.entries.map { it.label },
-                                    selectedIndex = AutoArchivePolicy.entries.indexOf(settings.autoArchive),
-                                    tagPrefix = "settings_archive",
-                                    onSelect = { onAutoArchiveChange(AutoArchivePolicy.entries[it]) },
-                                )
-                            }
-                        }
-                        SettingsFullDivider()
-                        SettingsToggleRow(
-                            icon = PixelIcons.Monitor,
-                            title = "Desktop site by default",
-                            subtitle = "Request desktop layout for newly opened tabs",
-                            checked = desktopSiteDefault,
-                            onToggle = { onDesktopSiteDefaultChange(!desktopSiteDefault) },
-                        )
-                        SettingsRowDivider()
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 58.dp)
-                                .clickable(onClick = onOpenArchive)
-                                .padding(horizontal = 16.dp, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            SettingsIconWell(PixelIcons.History)
-                            Column(modifier = Modifier.weight(1f)) {
-                                BasicText(
-                                    text = "Archived tabs",
-                                    style = SoodohType.Body.copy(
-                                        color = colors.textDefault,
-                                        fontWeight = FontWeight.Medium,
-                                    ),
-                                )
-                                BasicText(
-                                    text = if (archivedCount == 0) "No archived tabs" else "$archivedCount saved in archive",
-                                    style = SoodohType.Caption.copy(color = colors.textMuted),
-                                )
-                            }
-                            BasicText(
-                                text = "$archivedCount",
-                                style = SoodohType.Tabular.copy(color = colors.textMuted),
-                            )
-                            SoodohIcon(
-                                imageVector = PixelIcons.ChevronRight,
-                                contentDescription = null,
-                                tint = colors.textMuted,
-                                modifier = Modifier.size(14.dp),
-                            )
-                        }
-                    }
-                }
-
-                // STORAGE & DATA
-                SettingsSection("Storage") {
-                    GroupedSettingsCard {
-                        AnimatedContent(
-                            targetState = when {
-                                clearedInline -> 2
-                                confirmClear -> 1
-                                else -> 0
-                            },
-                            transitionSpec = {
-                                fadeIn(SoodohMotion.snappySpring()) togetherWith fadeOut(SoodohMotion.snappySpring())
-                            },
-                            label = "clear_data_state",
-                        ) { mode ->
-                            when (mode) {
-                                1 -> Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(14.dp),
-                                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    BasicText(
-                                        text = "Remove history, cookies, site cache, and cached favicons?",
-                                        style = SoodohType.Caption.copy(color = colors.textSubtle),
-                                    )
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        SettingsPage.APPEARANCE -> {
+                            SettingsSection("Display") {
+                                GroupedSettingsCard {
+                                    Column(
+                                        modifier = Modifier.padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(18.dp),
                                     ) {
-                                        TactileLabelButton(
-                                            label = "Cancel",
-                                            variant = TactileButtonVariant.Soft,
-                                            size = TactileButtonSize.Compact,
-                                            onClick = { confirmClear = false },
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                        TactileLabelButton(
-                                            label = "Clear all",
-                                            leadingIcon = PixelIcons.Trash,
-                                            variant = TactileButtonVariant.Danger,
-                                            size = TactileButtonSize.Compact,
-                                            onClick = {
-                                                onClearData()
-                                                confirmClear = false
-                                                clearedInline = true
-                                            },
-                                            modifier = Modifier.weight(1f),
+                                        ControlBlock(label = "Theme") {
+                                            SlidingSegmentedControl(
+                                                options = ThemePreference.entries.map { it.label },
+                                                selectedIndex = ThemePreference.entries.indexOf(settings.themePreference),
+                                                tagPrefix = "settings_theme",
+                                                onSelect = { onThemeChange(ThemePreference.entries[it]) },
+                                            )
+                                        }
+                                        ControlBlock(label = "Top tab bar") {
+                                            SlidingSegmentedControl(
+                                                options = TabBarStyle.entries.map { it.label },
+                                                selectedIndex = TabBarStyle.entries.indexOf(settings.tabBarStyle),
+                                                tagPrefix = "settings_tab_bar",
+                                                onSelect = { onTabBarStyleChange(TabBarStyle.entries[it]) },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            SettingsSection("Homepage") {
+                                GroupedSettingsCard {
+                                    Column(
+                                        modifier = Modifier.padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(18.dp),
+                                    ) {
+                                        ControlBlock(label = "Background") {
+                                            WallpaperPickerRow(
+                                                selected = settings.homepageWallpaper,
+                                                photoPath = settings.homepageWallpaperPhotoPath,
+                                                isDark = isDarkTheme,
+                                                onSelect = { choice ->
+                                                    if (choice == HomepageWallpaper.PHOTO) {
+                                                        onPickWallpaperPhoto()
+                                                    } else {
+                                                        onWallpaperChange(choice)
+                                                    }
+                                                },
+                                                onRemovePhoto = onRemoveWallpaperPhoto,
+                                            )
+                                        }
+                                        ControlBlock(label = "Speed Dial layout") {
+                                            SlidingSegmentedControl(
+                                                options = SpeedDialLayout.entries.map { it.label },
+                                                selectedIndex = SpeedDialLayout.entries.indexOf(settings.speedDialLayout),
+                                                tagPrefix = "settings_sd_layout",
+                                                onSelect = { onSpeedDialLayoutChange(SpeedDialLayout.entries[it]) },
+                                            )
+                                        }
+                                        if (settings.speedDialLayout == SpeedDialLayout.GRID) {
+                                            ControlBlock(label = "Grid columns") {
+                                                val cols = listOf(3, 4, 5)
+                                                SlidingSegmentedControl(
+                                                    options = cols.map { "$it cols" },
+                                                    selectedIndex = cols.indexOf(settings.speedDialColumns).coerceAtLeast(0),
+                                                    tagPrefix = "settings_sd_cols",
+                                                    onSelect = { onSpeedDialColumnsChange(cols[it]) },
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (settings.speedDialLayout == SpeedDialLayout.GRID) {
+                                        SettingsFullDivider()
+                                        SettingsToggleRow(
+                                            icon = PixelIcons.Grid,
+                                            title = "Show shortcut titles",
+                                            subtitle = "Display site names below Speed Dial icons",
+                                            checked = settings.showSpeedDialTitles,
+                                            onToggle = { onShowSpeedDialTitlesChange(!settings.showSpeedDialTitles) },
                                         )
                                     }
                                 }
-                                2 -> Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 58.dp)
-                                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    SettingsIconWell(PixelIcons.Check)
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        BasicText(
-                                            text = "Browsing data cleared",
-                                            style = SoodohType.Body.copy(
-                                                color = colors.textDefault,
-                                                fontWeight = FontWeight.Medium,
-                                            ),
-                                        )
-                                        BasicText(
-                                            text = "History, cookies, cache, and favicons removed",
-                                            style = SoodohType.Caption.copy(color = colors.textMuted),
-                                        )
+                            }
+                        }
+
+                        SettingsPage.SEARCH -> {
+                            SettingsSection("Search") {
+                                GroupedSettingsCard {
+                                    Column(
+                                        modifier = Modifier.padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                                    ) {
+                                        ControlBlock(label = "Default engine") {
+                                            SlidingSegmentedControl(
+                                                options = SearchEngine.entries.map { it.label },
+                                                selectedIndex = SearchEngine.entries.indexOf(settings.searchEngine),
+                                                tagPrefix = "settings_engine",
+                                                onSelect = { onSearchEngineChange(SearchEngine.entries[it]) },
+                                            )
+                                        }
                                     }
-                                }
-                                else -> Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 58.dp)
-                                        .clickable { confirmClear = true }
-                                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    SettingsIconWell(PixelIcons.Trash)
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        BasicText(
-                                            text = "Clear browsing data",
-                                            style = SoodohType.Body.copy(
-                                                color = colors.danger,
-                                                fontWeight = FontWeight.Medium,
-                                            ),
-                                        )
-                                        BasicText(
-                                            text = "History, cookies, cache, and favicons",
-                                            style = SoodohType.Caption.copy(color = colors.textMuted),
-                                        )
-                                    }
-                                    SoodohIcon(
-                                        imageVector = PixelIcons.ChevronRight,
-                                        contentDescription = null,
-                                        tint = colors.textMuted,
-                                        modifier = Modifier.size(14.dp),
+                                    SettingsFullDivider()
+                                    SettingsToggleRow(
+                                        icon = PixelIcons.Search,
+                                        title = "Live search suggestions",
+                                        subtitle = "Autocomplete from your selected engine",
+                                        checked = settings.searchSuggestionsEnabled,
+                                        onToggle = { onSearchSuggestionsChange(!settings.searchSuggestionsEnabled) },
                                     )
                                 }
                             }
-                        }
-                    }
-                }
 
-                // ABOUT & ENGINE CARD
-                val diag = remember(visible) { SoodohEngine.diagnostics() }
-                SettingsSection("About") {
-                    GroupedSettingsCard {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(onClick = onOpenAbout)
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            SettingsIconWell(PixelIcons.Zap)
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
-                            ) {
-                                BasicText(
-                                    text = "soodoh-browse v${BuildConfig.VERSION_NAME}",
-                                    style = SoodohType.Body.copy(
-                                        color = colors.textDefault,
-                                        fontWeight = FontWeight.SemiBold,
-                                    ),
-                                )
-                                BasicText(
-                                    text = "Chromium ${diag.chromiumVersion.substringBefore('.')} · Cefrium ${diag.cefriumVersion} · arm64-v8a",
-                                    style = SoodohType.Caption.copy(color = colors.textMuted),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                            SettingsSection("Start page") {
+                                GroupedSettingsCard {
+                                    Column(
+                                        modifier = Modifier.padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        ControlBlock(label = "Custom homepage URL") {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                SoodohInputField(
+                                                    value = homepageDraft,
+                                                    placeholder = "Speed Dial (default)",
+                                                    onValueChange = { homepageDraft = it },
+                                                    modifier = Modifier.weight(1f),
+                                                    onImeAction = {
+                                                        onHomepageChange(homepageDraft.trim())
+                                                        homepageSaved = true
+                                                    },
+                                                )
+                                                TactileLabelButton(
+                                                    label = if (homepageSaved) "Saved" else "Save",
+                                                    leadingIcon = if (homepageSaved) PixelIcons.Check else null,
+                                                    variant = TactileButtonVariant.Primary,
+                                                    size = TactileButtonSize.Compact,
+                                                    onClick = {
+                                                        onHomepageChange(homepageDraft.trim())
+                                                        homepageSaved = true
+                                                    },
+                                                )
+                                            }
+                                        }
+                                        BasicText(
+                                            text = "Leave empty to open Speed Dial on new tabs",
+                                            style = SoodohType.Caption.copy(color = colors.textMuted),
+                                        )
+                                    }
+                                }
                             }
-                            SoodohIcon(
-                                imageVector = PixelIcons.ChevronRight,
-                                contentDescription = null,
-                                tint = colors.textMuted,
-                                modifier = Modifier.size(14.dp),
-                            )
+                        }
+
+                        SettingsPage.PRIVACY -> {
+                            SettingsSection("Shields") {
+                                GroupedSettingsCard {
+                                    SettingsToggleRow(
+                                        icon = PixelIcons.Shield,
+                                        title = "Block ads & trackers",
+                                        subtitle = "adblock-rust · network & cosmetic shields",
+                                        checked = settings.blockAdsAndTrackers,
+                                        onToggle = { onBlockAdsChange(!settings.blockAdsAndTrackers) },
+                                    )
+                                    SettingsRowDivider()
+                                    SettingsNavRow(
+                                        icon = PixelIcons.Tabs,
+                                        title = "Filter lists & rules",
+                                        subtitle = "EasyList, uBlock, AdGuard Mobile, custom URLs",
+                                        onClick = onOpenFilterLists,
+                                        testTag = "settings_nav_filter_lists",
+                                    )
+                                }
+                            }
+
+                            SettingsSection("Tracking & cookies") {
+                                GroupedSettingsCard {
+                                    SettingsToggleRow(
+                                        icon = PixelIcons.Globe,
+                                        title = "Strip tracking links",
+                                        subtitle = "Remove utm_*, fbclid, gclid when copying or sharing",
+                                        checked = settings.stripTrackingLinks,
+                                        onToggle = { onStripTrackingChange(!settings.stripTrackingLinks) },
+                                    )
+                                    SettingsRowDivider()
+                                    SettingsToggleRow(
+                                        icon = PixelIcons.Lock,
+                                        title = "Block third-party cookies",
+                                        subtitle = "Prevent cross-site cookie tracking across tabs",
+                                        checked = settings.blockThirdPartyCookies,
+                                        onToggle = { onBlockCookiesChange(!settings.blockThirdPartyCookies) },
+                                    )
+                                }
+                            }
+
+                            SettingsSection("Protection") {
+                                GroupedSettingsCard {
+                                    Column(
+                                        modifier = Modifier.padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        ControlBlock(label = "Safe Browsing") {
+                                            SlidingSegmentedControl(
+                                                options = SafeBrowsingMode.entries.map { it.label },
+                                                selectedIndex = SafeBrowsingMode.entries.indexOf(safeBrowsingMode),
+                                                tagPrefix = "settings_safebrowsing",
+                                                onSelect = { onSafeBrowsingModeChange(SafeBrowsingMode.entries[it]) },
+                                            )
+                                        }
+                                        BasicText(
+                                            text = when {
+                                                safeBrowsingSupported == false ->
+                                                    "Requested preference isn't active in this Cefrium runtime build"
+                                                safeBrowsingMode == SafeBrowsingMode.OFF ->
+                                                    "No malware or phishing URL checks"
+                                                safeBrowsingMode == SafeBrowsingMode.ENHANCED ->
+                                                    "Faster proactive real-time threat protection"
+                                                else ->
+                                                    "Standard protection against dangerous sites and downloads"
+                                            },
+                                            style = SoodohType.Caption.copy(color = colors.textMuted),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        SettingsPage.TABS -> {
+                            SettingsSection("Speed & memory") {
+                                GroupedSettingsCard {
+                                    Column(
+                                        modifier = Modifier.padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                                    ) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            ControlBlock(label = "Preload pages") {
+                                                SlidingSegmentedControl(
+                                                    options = PreloadPagesMode.entries.map { it.label },
+                                                    selectedIndex = PreloadPagesMode.entries.indexOf(preloadPagesMode),
+                                                    tagPrefix = "settings_preload",
+                                                    onSelect = { onPreloadPagesModeChange(PreloadPagesMode.entries[it]) },
+                                                )
+                                            }
+                                            BasicText(
+                                                text = when (preloadPagesMode) {
+                                                    PreloadPagesMode.OFF ->
+                                                        "Only load pages after you open them"
+                                                    PreloadPagesMode.STANDARD ->
+                                                        "Preconnect & prefetch likely pages (respects Data Saver)"
+                                                    PreloadPagesMode.EXTENDED ->
+                                                        "Aggressive preconnect, prefetch & Prerender2 for instant loads"
+                                                },
+                                                style = SoodohType.Caption.copy(color = colors.textMuted),
+                                            )
+                                        }
+                                        ControlBlock(label = "Tab hibernation timeout") {
+                                            SlidingSegmentedControl(
+                                                options = TabHibernationTimeout.entries.map {
+                                                    when (it) {
+                                                        TabHibernationTimeout.FIVE_MINUTES -> "5m"
+                                                        TabHibernationTimeout.TEN_MINUTES -> "10m"
+                                                        TabHibernationTimeout.TWENTY_MINUTES -> "20m"
+                                                        TabHibernationTimeout.ONE_DAY -> "1d"
+                                                        TabHibernationTimeout.SEVEN_DAYS -> "7d"
+                                                    }
+                                                },
+                                                selectedIndex = TabHibernationTimeout.entries.indexOf(hibernationTimeout),
+                                                tagPrefix = "settings_hibernation",
+                                                onSelect = { onHibernationTimeoutChange(TabHibernationTimeout.entries[it]) },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            SettingsSection("Tabs") {
+                                GroupedSettingsCard {
+                                    Column(
+                                        modifier = Modifier.padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        ControlBlock(label = "Auto-archive inactive tabs") {
+                                            SlidingSegmentedControl(
+                                                options = AutoArchivePolicy.entries.map { it.label },
+                                                selectedIndex = AutoArchivePolicy.entries.indexOf(settings.autoArchive),
+                                                tagPrefix = "settings_archive",
+                                                onSelect = { onAutoArchiveChange(AutoArchivePolicy.entries[it]) },
+                                            )
+                                        }
+                                    }
+                                    SettingsFullDivider()
+                                    SettingsNavRow(
+                                        icon = PixelIcons.History,
+                                        title = "Archived tabs",
+                                        subtitle = if (archivedCount == 0) "No archived tabs" else "$archivedCount saved in archive",
+                                        trailingValue = "$archivedCount",
+                                        onClick = onOpenArchive,
+                                        testTag = "settings_nav_archived",
+                                    )
+                                }
+                            }
+
+                            SettingsSection("Page layout") {
+                                GroupedSettingsCard {
+                                    SettingsToggleRow(
+                                        icon = PixelIcons.Monitor,
+                                        title = "Desktop site by default",
+                                        subtitle = if (desktopSiteDefault) {
+                                            "Sites use desktop layout unless set to mobile"
+                                        } else {
+                                            "Sites use mobile layout unless set to desktop"
+                                        },
+                                        checked = desktopSiteDefault,
+                                        onToggle = { onDesktopSiteDefaultChange(!desktopSiteDefault) },
+                                    )
+                                    if (desktopOverrideCount > 0) {
+                                        SettingsRowDivider()
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 52.dp)
+                                                .clickable(onClick = onClearDesktopOverrides)
+                                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        ) {
+                                            SettingsIconWell(PixelIcons.Reload)
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                BasicText(
+                                                    text = "Reset site desktop preferences",
+                                                    style = SoodohType.Body.copy(
+                                                        color = colors.textDefault,
+                                                        fontWeight = FontWeight.Medium,
+                                                    ),
+                                                )
+                                                BasicText(
+                                                    text = if (desktopOverrideCount == 1) "1 saved site override" else "$desktopOverrideCount saved site overrides",
+                                                    style = SoodohType.Caption.copy(color = colors.textMuted),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        SettingsPage.STORAGE -> {
+                            SettingsSection("Browsing data") {
+                                GroupedSettingsCard {
+                                    AnimatedContent(
+                                        targetState = when {
+                                            clearedInline -> 2
+                                            confirmClear -> 1
+                                            else -> 0
+                                        },
+                                        transitionSpec = {
+                                            fadeIn(SoodohMotion.snappySpring()) togetherWith fadeOut(SoodohMotion.snappySpring())
+                                        },
+                                        label = "clear_data_state",
+                                    ) { mode ->
+                                        when (mode) {
+                                            1 -> Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(16.dp),
+                                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                                            ) {
+                                                BasicText(
+                                                    text = "Remove history, cookies, site cache, and cached favicons?",
+                                                    style = SoodohType.Caption.copy(color = colors.textSubtle),
+                                                )
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    TactileLabelButton(
+                                                        label = "Cancel",
+                                                        variant = TactileButtonVariant.Soft,
+                                                        size = TactileButtonSize.Compact,
+                                                        onClick = { confirmClear = false },
+                                                        modifier = Modifier.weight(1f),
+                                                    )
+                                                    TactileLabelButton(
+                                                        label = "Clear all",
+                                                        leadingIcon = PixelIcons.Trash,
+                                                        variant = TactileButtonVariant.Danger,
+                                                        size = TactileButtonSize.Compact,
+                                                        onClick = {
+                                                            onClearData()
+                                                            confirmClear = false
+                                                            clearedInline = true
+                                                        },
+                                                        modifier = Modifier.weight(1f),
+                                                    )
+                                                }
+                                            }
+                                            2 -> Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = 58.dp)
+                                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            ) {
+                                                SettingsIconWell(PixelIcons.Check)
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    BasicText(
+                                                        text = "Browsing data cleared",
+                                                        style = SoodohType.Body.copy(
+                                                            color = colors.textDefault,
+                                                            fontWeight = FontWeight.Medium,
+                                                        ),
+                                                    )
+                                                    BasicText(
+                                                        text = "History, cookies, cache, and favicons removed",
+                                                        style = SoodohType.Caption.copy(color = colors.textMuted),
+                                                    )
+                                                }
+                                            }
+                                            else -> Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = 58.dp)
+                                                    .clickable { confirmClear = true }
+                                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            ) {
+                                                SettingsIconWell(PixelIcons.Trash)
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    BasicText(
+                                                        text = "Clear browsing data",
+                                                        style = SoodohType.Body.copy(
+                                                            color = colors.danger,
+                                                            fontWeight = FontWeight.Medium,
+                                                        ),
+                                                    )
+                                                    BasicText(
+                                                        text = "History, cookies, cache, and favicons",
+                                                        style = SoodohType.Caption.copy(color = colors.textMuted),
+                                                    )
+                                                }
+                                                SoodohIcon(
+                                                    imageVector = PixelIcons.ChevronRight,
+                                                    contentDescription = null,
+                                                    tint = colors.textMuted,
+                                                    modifier = Modifier.size(14.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
-                }
 
-                Spacer(Modifier.height(20.dp))
+                    Spacer(Modifier.height(20.dp))
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun SettingsNavRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    trailingValue: String? = null,
+    onClick: () -> Unit,
+    testTag: String? = null,
+) {
+    val colors = Soodoh.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 58.dp)
+            .clickable(onClick = onClick)
+            .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        SettingsIconWell(icon)
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            BasicText(
+                text = title,
+                style = SoodohType.Body.copy(
+                    color = colors.textDefault,
+                    fontWeight = FontWeight.Medium,
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            BasicText(
+                text = subtitle,
+                style = SoodohType.Caption.copy(color = colors.textMuted),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (!trailingValue.isNullOrBlank()) {
+            BasicText(
+                text = trailingValue,
+                style = SoodohType.Tabular.copy(color = colors.textMuted),
+                maxLines = 1,
+            )
+        }
+        SoodohIcon(
+            imageVector = PixelIcons.ChevronRight,
+            contentDescription = null,
+            tint = colors.textMuted,
+            modifier = Modifier.size(14.dp),
+        )
     }
 }
 
@@ -933,7 +1148,7 @@ private fun SlidingSegmentedControl(
     val safeIndex = selectedIndex.coerceIn(0, options.lastIndex)
     val trackShape = remember { RoundedCornerShape(10.dp) }
     val thumbShape = remember { RoundedCornerShape(7.dp) }
-    val animatedIndex by animateFloatAsState(
+    val animatedIndexState = animateFloatAsState(
         targetValue = safeIndex.toFloat(),
         animationSpec = SoodohMotion.snappySpring(),
         label = "seg_thumb_$tagPrefix",
@@ -951,10 +1166,10 @@ private fun SlidingSegmentedControl(
         val segmentWidth = maxWidth / options.size
         val segmentWidthPx = with(LocalDensity.current) { segmentWidth.toPx() }
 
-        // Sliding elevated thumb
+        // Sliding elevated thumb (layout-phase offset read, zero recompositions)
         Box(
             modifier = Modifier
-                .offset { IntOffset((animatedIndex * segmentWidthPx).roundToInt(), 0) }
+                .offset { IntOffset((animatedIndexState.value * segmentWidthPx).roundToInt(), 0) }
                 .width(segmentWidth)
                 .fillMaxHeight()
                 .shadow(
@@ -1021,7 +1236,7 @@ private fun SettingsToggleRow(
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
     val travelPx = with(density) { 16.dp.toPx() }
-    val progress by animateFloatAsState(
+    val progressState = animateFloatAsState(
         targetValue = if (checked) 1f else 0f,
         animationSpec = SoodohMotion.snappySpring(),
         label = "dialog_switch",
@@ -1080,7 +1295,7 @@ private fun SettingsToggleRow(
             Box(
                 modifier = Modifier
                     .size(18.dp)
-                    .graphicsLayer { translationX = travelPx * progress }
+                    .graphicsLayer { translationX = travelPx * progressState.value }
                     .shadow(1.5.dp, CircleShape)
                     .clip(CircleShape)
                     .background(thumbColor),

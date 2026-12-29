@@ -327,7 +327,7 @@ private fun ExtensionCard(
     val primaryPageUrl = ext.popupUrl ?: ext.optionsUrl
 
     val travelPx = with(density) { 16.dp.toPx() }
-    val progress by animateFloatAsState(
+    val progressState = animateFloatAsState(
         targetValue = if (ext.enabled) 1f else 0f,
         animationSpec = SoodohMotion.snappySpring(),
         label = "ext_toggle_${ext.id}",
@@ -418,7 +418,7 @@ private fun ExtensionCard(
                 Box(
                     modifier = Modifier
                         .size(18.dp)
-                        .graphicsLayer { translationX = travelPx * progress }
+                        .graphicsLayer { translationX = travelPx * progressState.value }
                         .shadow(1.5.dp, CircleShape)
                         .clip(CircleShape)
                         .background(if (ext.enabled) colors.textInverted else colors.onBrand),

@@ -113,13 +113,14 @@ fun Modifier.soodohPress(
     targetScale: Float = SoodohMotion.PRESS_SCALE,
 ): Modifier = composed {
     val pressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
+    val scaleState = animateFloatAsState(
         targetValue = if (pressed) targetScale else 1f,
         animationSpec = if (pressed) SoodohMotion.press() else SoodohMotion.release(),
         label = "soodoh_press",
     )
     this.graphicsLayer {
-        scaleX = scale
-        scaleY = scale
+        val s = scaleState.value
+        scaleX = s
+        scaleY = s
     }
 }

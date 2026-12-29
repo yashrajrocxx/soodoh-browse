@@ -197,6 +197,32 @@ fun AboutScreen(
                         AboutDivider()
                         AboutInfoRow("Accept-Language", SoodohEngine.activeAcceptLanguages)
                         AboutDivider()
+                        AboutInfoRow("Cache cap", "${SoodohEngine.config.diskCacheSizeBytes / (1024 * 1024)} MB / ${SoodohEngine.config.mediaCacheSizeBytes / (1024 * 1024)} MB")
+                        AboutDivider()
+                        val asyncDns = diag.prefStatus["async_dns.enabled"]
+                        val preloadPref = diag.prefStatus["net.network_prediction_options"]
+                        val sbPref = diag.prefStatus["safebrowsing.enabled"]
+                        val swPref = diag.prefStatus["worker.service_worker_auto_preload_enabled"]
+                        AboutInfoRow(
+                            "Async DNS pref",
+                            prefStatusLabel(asyncDns),
+                        )
+                        AboutDivider()
+                        AboutInfoRow(
+                            "Preload pref",
+                            prefStatusLabel(preloadPref),
+                        )
+                        AboutDivider()
+                        AboutInfoRow(
+                            "SW preload pref",
+                            prefStatusLabel(swPref),
+                        )
+                        AboutDivider()
+                        AboutInfoRow(
+                            "Safe Browsing pref",
+                            prefStatusLabel(sbPref),
+                        )
+                        AboutDivider()
                         AboutInfoRow("Internal server", "soodoh://info")
                     }
                 }
@@ -293,4 +319,10 @@ private fun formatAboutBytes(bytes: Int): String = when {
     bytes >= 1024 * 1024 -> "${bytes / (1024 * 1024)}.${((bytes % (1024 * 1024)) * 10) / (1024 * 1024)} MB"
     bytes >= 1024 -> "${bytes / 1024} KB"
     else -> "$bytes B"
+}
+
+private fun prefStatusLabel(supported: Boolean?): String = when (supported) {
+    true -> "Accepted"
+    false -> "Ignored by runtime"
+    null -> "Pending init"
 }

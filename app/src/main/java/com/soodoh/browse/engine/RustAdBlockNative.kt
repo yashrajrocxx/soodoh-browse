@@ -17,17 +17,36 @@ internal object RustAdBlockNative {
             "unavailable"
         }
 
-    fun isReady(): Boolean = isLibraryLoaded && runCatching { nativeIsReady() }.getOrDefault(false)
+    @Volatile
+    private var cachedReady: Boolean = false
 
-    fun loadFromFile(datPath: String): Boolean =
-        isLibraryLoaded && runCatching { nativeLoadFromFile(datPath) }.getOrDefault(false)
+    fun isReady(): Boolean {
+        if (!isLibraryLoaded) return false
+        if (cachedReady) return true
+        val ready = runCatching { nativeIsReady() }.getOrDefault(false)
+        if (ready) cachedReady = true
+        return ready
+    }
 
-    fun installFromText(rulesText: String): Boolean =
-        isLibraryLoaded && runCatching { nativeInstallFromText(rulesText) }.getOrDefault(false)
+    fun loadFromFile(datPath: String): Boolean {
+        if (!isLibraryLoaded) return false
+        val ok = runCatching { nativeLoadFromFile(datPath) }.getOrDefault(false)
+        if (ok) cachedReady = true
+        return ok
+    }
+
+    fun installFromText(rulesText: String): Boolean {
+        if (!isLibraryLoaded) return false
+        val ok = runCatching { nativeInstallFromText(rulesText) }.getOrDefault(false)
+        if (ok) cachedReady = true
+        return ok
+    }
 
     fun compileListsJson(listsJson: String, outPath: String): Int =
         if (isLibraryLoaded) {
-            runCatching { nativeCompileListsJson(listsJson, outPath) }.getOrDefault(-99)
+            runCatching { nativeCompileListsJson(listsJson, outPath) }.getOrDefault(-99).also { bytes ->
+                if (bytes > 0 || bytes == -3) cachedReady = true
+            }
         } else {
             -100
         }

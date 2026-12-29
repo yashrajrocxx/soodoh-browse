@@ -425,7 +425,7 @@ fun ReorderableFolderList(
             val isRenaming = renamingId == folder.id
             val isConfirmDel = confirmDeleteId == folder.id
             val canDelete = canDeleteLast || folders.size > 1
-            val liftScale by animateFloatAsState(
+            val liftScaleState = animateFloatAsState(
                 targetValue = if (isDragging) 1.03f else 1f,
                 animationSpec = SoodohMotion.snappySpring(),
                 label = "folder_drag_scale",
@@ -443,8 +443,9 @@ fun ReorderableFolderList(
                         ),
                     )
                     .graphicsLayer {
-                        scaleX = liftScale
-                        scaleY = liftScale
+                        val s = liftScaleState.value
+                        scaleX = s
+                        scaleY = s
                         if (isDragging) translationY = dragOffsetY
                     }
                     .then(

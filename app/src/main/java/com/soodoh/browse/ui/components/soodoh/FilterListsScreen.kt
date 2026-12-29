@@ -529,7 +529,7 @@ private fun FilterToggleRow(
     val colors = Soodoh.colors
     val haptics = LocalHapticFeedback.current
     val travelPx = with(LocalDensity.current) { 16.dp.toPx() }
-    val progress by animateFloatAsState(
+    val progressState = animateFloatAsState(
         targetValue = if (checked) 1f else 0f,
         animationSpec = SoodohMotion.snappySpring(),
         label = "filter_switch",
@@ -585,7 +585,7 @@ private fun FilterToggleRow(
             Box(
                 modifier = Modifier
                     .size(18.dp)
-                    .graphicsLayer { translationX = travelPx * progress }
+                    .graphicsLayer { translationX = travelPx * progressState.value }
                     .shadow(1.5.dp, CircleShape)
                     .clip(CircleShape)
                     .background(thumbColor),

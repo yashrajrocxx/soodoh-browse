@@ -43,6 +43,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -77,6 +78,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.soodoh.browse.engine.FaviconCache
+import com.soodoh.browse.engine.SoodohEngine
 import com.soodoh.browse.state.HomeGridEntry
 import com.soodoh.browse.state.HomeWidgetSize
 import com.soodoh.browse.state.HomepageWallpaper
@@ -209,6 +211,7 @@ fun SpeedDialHomepage(
     gridLayout: SpeedDialLayout = SpeedDialLayout.GRID,
     gridColumns: Int = 4,
     showTitles: Boolean = true,
+    isWallpaperActive: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val haptics = LocalHapticFeedback.current
@@ -275,6 +278,7 @@ fun SpeedDialHomepage(
     val isPhotoWallpaper = homepageWallpaper == HomepageWallpaper.PHOTO
     val safeCols = gridColumns.coerceIn(3, 5)
 
+    CompositionLocalProvider(LocalHomeVisible provides isWallpaperActive) {
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -302,6 +306,7 @@ fun SpeedDialHomepage(
             wallpaper = homepageWallpaper,
             photoPath = wallpaperPhotoPath,
             isDark = isDarkTheme,
+            isActive = isWallpaperActive,
             modifier = Modifier.fillMaxSize(),
         )
 
@@ -460,6 +465,9 @@ fun SpeedDialHomepage(
                                             startPos.y >= ty && startPos.y <= ty + h
                                     } ?: return@awaitEachGesture
                                     val keyStr = hit.entry.stableKey
+                                    (hit.entry as? HomeGridEntry.Site)?.let {
+                                        SoodohEngine.preconnect(it.site.url)
+                                    }
 
                                     var holdTriggered = false
                                     var movedBeforeHold = false
@@ -642,7 +650,7 @@ fun SpeedDialHomepage(
                                     x = itemLeftPx(cell.col).roundToInt(),
                                     y = itemTopPx(cell.row).roundToInt(),
                                 )
-                                val animatedOffset by animateIntOffsetAsState(
+                                val animatedOffsetState = animateIntOffsetAsState(
                                     targetValue = targetOffset,
                                     animationSpec = spring(
                                         dampingRatio = 0.86f,
@@ -650,15 +658,7 @@ fun SpeedDialHomepage(
                                     ),
                                     label = "grid_pos_$itemKey",
                                 )
-                                val effectiveOffset = if (isDragging) {
-                                    IntOffset(
-                                        x = (dragAnchorX + dragFingerOffsetX).roundToInt(),
-                                        y = (dragAnchorY + dragFingerOffsetY).roundToInt(),
-                                    )
-                                } else {
-                                    animatedOffset
-                                }
-                                val liftScale by animateFloatAsState(
+                                val liftScaleState = animateFloatAsState(
                                     targetValue = if (isDragging) 1.05f else 1f,
                                     animationSpec = SoodohMotion.snappySpring(),
                                     label = "grid_scale_$itemKey",
@@ -676,13 +676,23 @@ fun SpeedDialHomepage(
 
                                 Box(
                                     modifier = Modifier
-                                        .offset { effectiveOffset }
+                                        .offset {
+                                            if (isDragging) {
+                                                IntOffset(
+                                                    x = (dragAnchorX + dragFingerOffsetX).roundToInt(),
+                                                    y = (dragAnchorY + dragFingerOffsetY).roundToInt(),
+                                                )
+                                            } else {
+                                                animatedOffsetState.value
+                                            }
+                                        }
                                         .width(widthDp)
                                         .height(heightDp)
                                         .zIndex(if (isDragging) 20f else if (openMenuEntryKey == itemKey) 15f else 0f)
                                         .graphicsLayer {
-                                            scaleX = liftScale
-                                            scaleY = liftScale
+                                            val s = liftScaleState.value
+                                            scaleX = s
+                                            scaleY = s
                                         },
                                 ) {
                                     when (val entry = cell.entry) {
@@ -806,6 +816,7 @@ fun SpeedDialHomepage(
                 }
             }
         }
+    }
     }
 }
 
@@ -964,6 +975,9 @@ private fun CompactListHomepage(
                                 down.position.y in r.top..(r.top + r.height)
                         } ?: return@awaitEachGesture
                         val entry = hit.entry
+                        (entry as? HomeGridEntry.Site)?.let {
+                            SoodohEngine.preconnect(it.site.url)
+                        }
                         val keyStr = entry.stableKey
                         val startPos = down.position
                         var holdTriggered = false
@@ -1107,16 +1121,11 @@ private fun CompactListHomepage(
                 key(entry.stableKey) {
                     val itemKey = entry.stableKey
                     val isDragging = draggingKey == itemKey
-                    val animatedOffset by animateIntOffsetAsState(
+                    val animatedOffsetState = animateIntOffsetAsState(
                         targetValue = IntOffset(rect.left.roundToInt(), rect.top.roundToInt()),
                         animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
                         label = "list_pos_$itemKey",
                     )
-                    val effectiveOffset = if (isDragging) {
-                        IntOffset((dragAnchorX + dragOffsetX).roundToInt(), (dragAnchorY + dragOffsetY).roundToInt())
-                    } else {
-                        animatedOffset
-                    }
                     val itemWidthDp by animateDpAsState(
                         targetValue = with(density) { rect.width.toDp() },
                         animationSpec = spring(dampingRatio = 0.84f, stiffness = 360f),
@@ -1127,7 +1136,7 @@ private fun CompactListHomepage(
                         animationSpec = spring(dampingRatio = 0.84f, stiffness = 360f),
                         label = "list_h_$itemKey",
                     )
-                    val liftScale by animateFloatAsState(
+                    val liftScaleState = animateFloatAsState(
                         targetValue = if (isDragging) 1.035f else 1f,
                         animationSpec = SoodohMotion.snappySpring(),
                         label = "list_scale_$itemKey",
@@ -1135,13 +1144,20 @@ private fun CompactListHomepage(
 
                     Box(
                         modifier = Modifier
-                            .offset { effectiveOffset }
+                            .offset {
+                                if (isDragging) {
+                                    IntOffset((dragAnchorX + dragOffsetX).roundToInt(), (dragAnchorY + dragOffsetY).roundToInt())
+                                } else {
+                                    animatedOffsetState.value
+                                }
+                            }
                             .width(itemWidthDp)
                             .height(itemHeightDp)
                             .zIndex(if (isDragging) 20f else if (openMenuEntryKey == itemKey) 15f else 0f)
                             .graphicsLayer {
-                                scaleX = liftScale
-                                scaleY = liftScale
+                                val s = liftScaleState.value
+                                scaleX = s
+                                scaleY = s
                             },
                     ) {
                         when (entry) {

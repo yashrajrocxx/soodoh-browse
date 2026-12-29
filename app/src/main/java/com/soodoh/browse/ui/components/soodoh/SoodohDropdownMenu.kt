@@ -126,7 +126,7 @@ fun SoodohDropdownMenu(
     }
 
     val transition = rememberTransition(transitionState, label = "soodoh_dropdown")
-    val alpha by transition.animateFloat(
+    val alphaState = transition.animateFloat(
         transitionSpec = {
             if (false isTransitioningTo true) {
                 tween(durationMillis = 120, easing = SoodohMotion.SheetEasing)
@@ -137,7 +137,7 @@ fun SoodohDropdownMenu(
         label = "dropdown_alpha",
     ) { isOpen -> if (isOpen) 1f else 0f }
 
-    val scale by transition.animateFloat(
+    val scaleState = transition.animateFloat(
         transitionSpec = {
             if (false isTransitioningTo true) {
                 SoodohMotion.snappySpring()
@@ -163,9 +163,10 @@ fun SoodohDropdownMenu(
             modifier = modifier
                 .width(width)
                 .graphicsLayer {
-                    this.alpha = alpha
-                    scaleX = scale
-                    scaleY = scale
+                    this.alpha = alphaState.value
+                    val s = scaleState.value
+                    scaleX = s
+                    scaleY = s
                     transformOrigin = origin
                 }
                 .shadow(

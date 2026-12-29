@@ -97,6 +97,7 @@ import com.soodoh.browse.engine.SitePermissionHelper
 import com.soodoh.browse.engine.SoodohDownloadManager
 import com.soodoh.browse.engine.SoodohEngine
 import com.soodoh.browse.engine.SoodohPreferences
+import com.soodoh.browse.engine.desktopSiteKey
 import com.soodoh.browse.engine.formatDownloadSpeed
 import com.soodoh.browse.engine.stripTrackingParams
 import com.soodoh.browse.state.BrowserStore
@@ -205,6 +206,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             val state by browserStore.state.collectAsStateWithLifecycle()
             val hibernationTimeout by SoodohPreferences.tabHibernationTimeout.collectAsStateWithLifecycle()
+            val preloadPagesMode by SoodohPreferences.preloadPagesMode.collectAsStateWithLifecycle()
+            val safeBrowsingMode by SoodohPreferences.safeBrowsingMode.collectAsStateWithLifecycle()
             val desktopSiteDefault by SoodohPreferences.desktopSiteDefault.collectAsStateWithLifecycle()
             val isDark = when (state.settings.themePreference) {
                 ThemePreference.SYSTEM -> isSystemInDarkTheme()
@@ -233,7 +236,15 @@ class MainActivity : ComponentActivity() {
                 FaviconCache.warmUpDomains(domains)
                 // Frame 1 (Speed Dial) is now rendered: warm Chromium on the main-thread idle queue
                 // so the very first tile tap or URL submit starts immediately.
-                SoodohEngine.scheduleIdleWarmUp(applicationContext)
+                SoodohEngine.scheduleIdleWarmUp(applicationContext) {
+                    if (SoodohPreferences.preloadPagesMode.value == com.soodoh.browse.engine.PreloadPagesMode.EXTENDED) {
+                        val latest = browserStore.state.value
+                        SoodohEngine.preconnect("https://${latest.settings.searchEngine.domain}")
+                        latest.activeFolder.sites.take(2).forEach { pin ->
+                            SoodohEngine.preconnect(pin.url)
+                        }
+                    }
+                }
             }
 
             LaunchedEffect(state.activeTabId, state.activeTab.navVersion, state.activeTab.isNewTab, state.activeTab.error) {
@@ -247,6 +258,8 @@ class MainActivity : ComponentActivity() {
                     scrollController = scrollController,
                     isDarkTheme = isDark,
                     hibernationTimeout = hibernationTimeout,
+                    preloadPagesMode = preloadPagesMode,
+                    safeBrowsingMode = safeBrowsingMode,
                     desktopSiteDefault = desktopSiteDefault,
                     pendingPermission = pendingPermission,
                     onPermissionDecision = { allow ->
@@ -349,6 +362,9 @@ class MainActivity : ComponentActivity() {
 
         tabPool.onLinkLongPress = { url ->
             browserStore.openLinkPeek(url)
+        }
+        tabPool.onDesktopModeChanged = { tabId, isDesktop ->
+            browserStore.setTabDesktopMode(tabId, isDesktop)
         }
         tabPool.onContextMenuRequest = { tabId, menu ->
             pendingContextMenu = PendingContextMenuUi(tabId, menu)
@@ -510,6 +526,8 @@ private fun SoodohBrowserRoot(
     scrollController: BottomBarScrollController,
     isDarkTheme: Boolean,
     hibernationTimeout: com.soodoh.browse.engine.TabHibernationTimeout,
+    preloadPagesMode: com.soodoh.browse.engine.PreloadPagesMode,
+    safeBrowsingMode: com.soodoh.browse.engine.SafeBrowsingMode,
     desktopSiteDefault: Boolean,
     pendingPermission: PendingPermissionUi?,
     onPermissionDecision: (Boolean) -> Unit,
@@ -606,6 +624,8 @@ private fun SoodohBrowserRoot(
         }
     }
     val shieldDisabledHosts by SoodohPreferences.shieldDisabledHosts.collectAsStateWithLifecycle()
+    val desktopEnabledHosts by SoodohPreferences.desktopEnabledHosts.collectAsStateWithLifecycle()
+    val desktopDisabledHosts by SoodohPreferences.desktopDisabledHosts.collectAsStateWithLifecycle()
 
     val toggleTheme: () -> Unit = {
         store.setThemePreference(if (isDarkTheme) ThemePreference.LIGHT else ThemePreference.DARK)
@@ -776,6 +796,12 @@ private fun SoodohBrowserRoot(
                             exit = fadeOut(tween(150, easing = SoodohMotion.SheetEasing)),
                             modifier = Modifier.fillMaxSize(),
                         ) {
+                            val isHomeWallpaperVisible = activeTab.isNewTab &&
+                                !state.isSwitcherOpen &&
+                                !showSettingsDialog &&
+                                !showAboutScreen &&
+                                !showFilterListsScreen &&
+                                !showExtensionsScreen
                             SpeedDialHomepage(
                                 folders = state.speedDialFolders,
                                 activeFolderIndex = state.activeFolderIndex,
@@ -812,6 +838,7 @@ private fun SoodohBrowserRoot(
                                 gridLayout = state.settings.speedDialLayout,
                                 gridColumns = state.settings.speedDialColumns,
                                 showTitles = state.settings.showSpeedDialTitles,
+                                isWallpaperActive = isHomeWallpaperVisible,
                             )
                         }
 
@@ -1302,13 +1329,28 @@ private fun SoodohBrowserRoot(
                             },
                         )
                         MenuRowDivider()
+                        val desktopTargetUrl = activeTab.url.ifBlank { activeTab.domain }
+                        val hasDesktopOverride = remember(
+                            desktopTargetUrl,
+                            desktopEnabledHosts,
+                            desktopDisabledHosts,
+                        ) {
+                            desktopSiteKey(desktopTargetUrl).isNotEmpty() &&
+                                SoodohPreferences.hasDesktopSiteOverride(desktopTargetUrl)
+                        }
                         SoodohSheetRow(
                             icon = PixelIcons.Monitor,
                             label = if (activeTab.isDesktopMode) "Mobile site" else "Desktop site",
+                            trailingText = if (hasDesktopOverride) {
+                                if (activeTab.isDesktopMode) "Desktop" else "Mobile"
+                            } else {
+                                null
+                            },
                             onClick = {
                                 val next = !activeTab.isDesktopMode
                                 showMoreSheet = false
-                                store.toggleDesktopMode(reload = false)
+                                SoodohPreferences.setDesktopModeForSite(context, desktopTargetUrl, next)
+                                store.setActiveTabDesktopMode(next, reload = false)
                                 pool.setDesktopMode(activeTab.id, next, reload = true)
                             },
                         )
@@ -1494,7 +1536,11 @@ private fun SoodohBrowserRoot(
             settings = state.settings,
             archivedCount = state.archivedTabs.size,
             hibernationTimeout = hibernationTimeout,
+            preloadPagesMode = preloadPagesMode,
+            safeBrowsingMode = safeBrowsingMode,
+            safeBrowsingSupported = remember(showSettingsDialog) { SoodohEngine.isSafeBrowsingSupported() },
             desktopSiteDefault = desktopSiteDefault,
+            desktopOverrideCount = desktopEnabledHosts.size + desktopDisabledHosts.size,
             isDarkTheme = isDarkTheme,
             onDismiss = { showSettingsDialog = false },
             onThemeChange = { store.setThemePreference(it) },
@@ -1517,7 +1563,16 @@ private fun SoodohBrowserRoot(
             onSearchEngineChange = { store.setSearchEngine(it) },
             onAutoArchiveChange = { store.setAutoArchive(it) },
             onHibernationTimeoutChange = { SoodohPreferences.setTabHibernationTimeout(context, it) },
-            onDesktopSiteDefaultChange = { SoodohPreferences.setDesktopSiteDefault(context, it) },
+            onPreloadPagesModeChange = { SoodohPreferences.setPreloadPagesMode(context, it) },
+            onSafeBrowsingModeChange = { SoodohPreferences.setSafeBrowsingMode(context, it) },
+            onDesktopSiteDefaultChange = { enabled ->
+                SoodohPreferences.setDesktopSiteDefault(context, enabled)
+                store.syncDesktopModesWithPreferences()
+            },
+            onClearDesktopOverrides = {
+                SoodohPreferences.clearDesktopSiteOverrides(context)
+                store.syncDesktopModesWithPreferences()
+            },
             onSearchSuggestionsChange = { store.setSearchSuggestionsEnabled(it) },
             onHomepageChange = { store.setHomepageUrl(it) },
             onBlockAdsChange = { store.setBlockAdsAndTrackers(it) },

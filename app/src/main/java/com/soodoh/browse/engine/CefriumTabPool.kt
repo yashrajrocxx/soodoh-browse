@@ -77,7 +77,6 @@ class CefriumTabPool {
     private val sessions = mutableMapOf<String, SoodohTabSession>()
     private val collectorJobs = mutableMapOf<String, Job>()
     private val lastLoadedVersion = mutableMapOf<String, Pair<Int, Int>>() // navVersion to reloadNonce
-    private val lastDesktopState = mutableMapOf<String, Boolean>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingReapRunnable: Runnable? = null
@@ -107,6 +106,7 @@ class CefriumTabPool {
     var onFindResult: ((tabId: String, total: Int, activeOrdinal: Int) -> Unit)? = null
     var onThemeColorChanged: ((tabId: String, colorArgb: Int?) -> Unit)? = null
     var onFullscreenChanged: ((tabId: String, fullscreen: Boolean) -> Unit)? = null
+    var onDesktopModeChanged: ((tabId: String, desktopMode: Boolean) -> Unit)? = null
     var onCreateWindow: ((targetUrl: String, isPrivate: Boolean) -> Unit)? = null
     /** Called when a real popup browser should be adopted directly by a new tab ID. Returns new tab ID or null. */
     var onAdoptPopupTab: ((targetUrl: String, isPrivate: Boolean, parentTabId: String) -> String?)? = null
@@ -131,21 +131,18 @@ class CefriumTabPool {
     var activeTabId: String? = null
 
     fun sessionFor(tab: UiTabState): SoodohTabSession {
-        sessions[tab.id]?.let { existing ->
-            val prevDesktop = lastDesktopState[tab.id]
-            if (prevDesktop != null && prevDesktop != tab.isDesktopMode) {
-                lastDesktopState[tab.id] = tab.isDesktopMode
-                existing.applyDesktopMode(tab.isDesktopMode, reload = false)
-            }
-            return existing
-        }
+        sessions[tab.id]?.let { return it }
 
         val tabId = tab.id
         val session = SoodohEngine.createSession(private = tab.isPrivate)
         attachSessionDelegate(tabId, session)
         sessions[tabId] = session
-        lastDesktopState[tabId] = tab.isDesktopMode
-        if (tab.isDesktopMode) {
+        val initialDesktop = if (desktopSiteKey(tab.url).isNotEmpty()) {
+            SoodohPreferences.resolveDesktopModeForUrl(tab.url)
+        } else {
+            tab.isDesktopMode
+        }
+        if (initialDesktop) {
             session.applyDesktopMode(true, reload = false)
         }
         observeSessionState(tabId, session)
@@ -217,7 +214,6 @@ class CefriumTabPool {
                 )
                 sessions[newTabId] = newSession
                 lastLoadedVersion[newTabId] = 1 to 0
-                lastDesktopState[newTabId] = false
                 observeSessionState(newTabId, newSession)
                 return true
             }
@@ -255,6 +251,10 @@ class CefriumTabPool {
 
             override fun onFullscreenChanged(session: SoodohTabSession, fullscreen: Boolean) {
                 this@CefriumTabPool.onFullscreenChanged?.invoke(tabId, fullscreen)
+            }
+
+            override fun onDesktopModeChanged(session: SoodohTabSession, desktopMode: Boolean) {
+                this@CefriumTabPool.onDesktopModeChanged?.invoke(tabId, desktopMode)
             }
 
             override fun onScrollStarted(session: SoodohTabSession, scrollY: Int, maxScrollY: Int) {
@@ -303,7 +303,12 @@ class CefriumTabPool {
                 onStateUpdate?.invoke(
                     tabId,
                     engineState.title.takeIf { it.isNotBlank() },
-                    engineState.url.takeIf { it.startsWith("http://") || it.startsWith("https://") },
+                    engineState.url.takeIf {
+                        it.startsWith("http://") ||
+                            it.startsWith("https://") ||
+                            it.startsWith("soodoh://") ||
+                            it.startsWith("chrome-extension://")
+                    },
                     engineState.progress / 100f,
                     engineState.isLoading,
                     engineState.canGoBack,
@@ -316,9 +321,6 @@ class CefriumTabPool {
 
     fun syncLoadIfNeeded(session: SoodohTabSession, tab: UiTabState) {
         if (tab.isNewTab) return
-        if (session.state.value.desktopMode != tab.isDesktopMode) {
-            session.applyDesktopMode(tab.isDesktopMode, reload = false)
-        }
         val version = tab.navVersion to tab.reloadNonce
         val prev = lastLoadedVersion[tab.id]
         when {
@@ -427,7 +429,6 @@ class CefriumTabPool {
         tabIds.forEach { id ->
             collectorJobs.remove(id)?.cancel()
             lastLoadedVersion.remove(id)
-            lastDesktopState.remove(id)
             sessions.remove(id)?.let { toClose.add(it) }
         }
         if (toClose.isEmpty()) return
@@ -450,7 +451,6 @@ class CefriumTabPool {
         sessions.values.forEach { it.close() }
         sessions.clear()
         lastLoadedVersion.clear()
-        lastDesktopState.clear()
         scope.cancel()
     }
 }

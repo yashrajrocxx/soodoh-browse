@@ -127,6 +127,8 @@ fun UrlBottomSheet(
     val keyboard = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
     val dragOffsetY = remember { Animatable(0f) }
+    var isDragging by remember { mutableStateOf(false) }
+    var rawDragY by remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
 
     // Keep full TextFieldValue locally so we can select the entire URL on sheet open
     // without clobbering cursor placement while the user is typing.
@@ -146,6 +148,8 @@ fun UrlBottomSheet(
     LaunchedEffect(visible) {
         if (visible) {
             copiedFeedback = false
+            isDragging = false
+            rawDragY = 0f
             dragOffsetY.snapTo(0f)
             // Select the entire prefilled URL so typing immediately replaces it.
             fieldValue = TextFieldValue(
@@ -208,10 +212,16 @@ fun UrlBottomSheet(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(colors.backdropScrim)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onDismiss,
+                    .then(
+                        if (visible) {
+                            Modifier.clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = onDismiss,
+                            )
+                        } else {
+                            Modifier
+                        },
                     ),
             )
         }
@@ -238,7 +248,7 @@ fun UrlBottomSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(dockedSheetHeight)
-                    .graphicsLayer { translationY = dragOffsetY.value }
+                    .graphicsLayer { translationY = if (isDragging) rawDragY else dragOffsetY.value }
                     .shadow(
                         elevation = 24.dp,
                         shape = sheetShape,
@@ -253,12 +263,17 @@ fun UrlBottomSheet(
                         detectVerticalDragGestures(
                             onDragStart = {
                                 vt.resetTracking()
+                                rawDragY = dragOffsetY.value
+                                isDragging = true
                             },
                             onDragEnd = {
+                                val y = rawDragY
                                 val vy = vt.calculateVelocity().y
-                                val shouldDismiss = dragOffsetY.value > dismissThresholdPx ||
-                                    (vy > flingDismissVelocityPx && dragOffsetY.value > 12f)
+                                val shouldDismiss = y > dismissThresholdPx ||
+                                    (vy > flingDismissVelocityPx && y > 12f)
                                 scope.launch {
+                                    dragOffsetY.snapTo(y)
+                                    isDragging = false
                                     if (shouldDismiss) {
                                         onDismiss()
                                     } else {
@@ -267,14 +282,18 @@ fun UrlBottomSheet(
                                 }
                             },
                             onDragCancel = {
-                                scope.launch { dragOffsetY.animateTo(0f, SoodohMotion.snappySpring()) }
+                                val y = rawDragY
+                                scope.launch {
+                                    dragOffsetY.snapTo(y)
+                                    isDragging = false
+                                    dragOffsetY.animateTo(0f, SoodohMotion.snappySpring())
+                                }
                             },
                             onVerticalDrag = { change, amount ->
-                                if (amount > 0f || dragOffsetY.value > 0f) {
+                                if (amount > 0f || rawDragY > 0f) {
                                     change.consume()
                                     vt.addPosition(change.uptimeMillis, change.position)
-                                    val next = (dragOffsetY.value + amount).coerceAtLeast(0f)
-                                    scope.launch { dragOffsetY.snapTo(next) }
+                                    rawDragY = (rawDragY + amount).coerceAtLeast(0f)
                                 }
                             },
                         )

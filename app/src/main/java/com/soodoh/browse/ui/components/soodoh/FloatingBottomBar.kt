@@ -215,7 +215,7 @@ fun FloatingBottomBar(
                 animationSpec = SoodohMotion.snappySpring(),
                 label = "bar3_center_bg",
             )
-            val centerElev by animateDpAsState(
+            val centerElevState = animateDpAsState(
                 targetValue = when {
                     centerPressed -> 2.dp
                     isSwiping -> 10.dp
@@ -224,7 +224,7 @@ fun FloatingBottomBar(
                 animationSpec = SoodohMotion.snappySpring(),
                 label = "bar3_center_elev",
             )
-            val swipeScale by animateFloatAsState(
+            val swipeScaleState = animateFloatAsState(
                 targetValue = if (isSwiping) 1.02f else 1f,
                 animationSpec = SoodohMotion.snappySpring(),
                 label = "bar3_swipe_scale",
@@ -279,8 +279,9 @@ fun FloatingBottomBar(
                         .height(50.dp)
                         .graphicsLayer {
                             translationX = rubberDragX * 0.48f
-                            scaleX = swipeScale
-                            scaleY = swipeScale
+                            val s = swipeScaleState.value
+                            scaleX = s
+                            scaleY = s
                         }
                         .pointerInput(isNewTab, isMinimized) {
                             val vt = VelocityTracker()
@@ -364,12 +365,13 @@ fun FloatingBottomBar(
                             .width(186.dp)
                             .height(44.dp)
                             .soodohPress(centerInteraction, targetScale = 0.95f)
-                            .shadow(
-                                elevation = centerElev,
-                                shape = centerShape,
-                                ambientColor = colors.shadowAmbient,
-                                spotColor = colors.shadowSpot,
-                            )
+                            .graphicsLayer {
+                                shadowElevation = centerElevState.value.toPx()
+                                shape = centerShape
+                                clip = false
+                                ambientShadowColor = colors.shadowAmbient
+                                spotShadowColor = colors.shadowSpot
+                            }
                             .clip(centerShape)
                             .background(centerBg)
                             .border(
@@ -541,7 +543,7 @@ private fun FloatingSideButton(
         animationSpec = SoodohMotion.snappySpring(),
         label = "bar3_side_bg",
     )
-    val elev by animateDpAsState(
+    val elevState = animateDpAsState(
         targetValue = if (pressed) 2.dp else 7.dp,
         animationSpec = SoodohMotion.snappySpring(),
         label = "bar3_side_elev",
@@ -561,12 +563,13 @@ private fun FloatingSideButton(
             modifier = Modifier
                 .size(44.dp)
                 .soodohPress(interaction, targetScale = 0.91f)
-                .shadow(
-                    elevation = elev,
-                    shape = shape,
-                    ambientColor = colors.shadowAmbient,
-                    spotColor = colors.shadowSpot,
-                )
+                .graphicsLayer {
+                    shadowElevation = elevState.value.toPx()
+                    this.shape = shape
+                    clip = false
+                    ambientShadowColor = colors.shadowAmbient
+                    spotShadowColor = colors.shadowSpot
+                }
                 .clip(shape)
                 .background(bg)
                 .border(

@@ -5,6 +5,13 @@
 -keep class com.cefrium.** { *; }
 -keep class org.chromium.base.CommandLine { *; }
 -keep class org.chromium.cc.mojom.RootScrollOffsetUpdateFrequency { *; }
+-keep class org.chromium.chrome.browser.prefetch.settings.PreloadPagesSettingsBridge { *; }
+-keep class org.chromium.chrome.browser.profiles.Profile { *; }
+-keep class org.chromium.chrome.browser.profiles.ProfileManager { *; }
+-keep class org.chromium.chrome.browser.safe_browsing.SafeBrowsingBridge { *; }
+-keep class org.chromium.components.prefs.PrefService { *; }
+-keep class org.chromium.components.user_prefs.UserPrefs { *; }
+-keep class org.chromium.content_public.browser.BrowserContextHandle { *; }
 -keep class org.chromium.content_public.browser.GestureListenerManager { *; }
 -keep class org.chromium.content_public.browser.GestureStateListener { *; }
 -keep class org.chromium.content_public.browser.NavigationController { *; }

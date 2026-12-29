@@ -57,6 +57,12 @@ data class SoodohEngineConfig(
         "BackForwardCache",
         "ParallelDownloading",
         "WebAssemblyLazyCompilation",
+        "Prerender2",
+        "SpeculationRulesPrefetchFuture",
+        "EarlyHintsPreloadForNavigation",
+        "ZstdCompression",
+        "PreconnectToSearch",
+        "PreconnectOnTabCreation",
     ),
     /** Chromium --disable-features merged safely with Cefrium's own features. */
     val disableFeatures: List<String> = listOf(
@@ -90,14 +96,14 @@ data class SoodohEngineConfig(
                 lowRam || (totalBytes in 1L..(3L * 1024L * 1024L * 1024L)) -> SoodohEngineConfig(
                     maxLiveBrowsers = 2,
                     rendererProcessLimit = 2,
-                    diskCacheSizeBytes = 25L * 1024L * 1024L,
-                    mediaCacheSizeBytes = 10L * 1024L * 1024L,
+                    diskCacheSizeBytes = 48L * 1024L * 1024L,
+                    mediaCacheSizeBytes = 16L * 1024L * 1024L,
                 )
                 totalBytes in 1L..(5L * 1024L * 1024L * 1024L) -> SoodohEngineConfig(
                     maxLiveBrowsers = 3,
                     rendererProcessLimit = 2,
-                    diskCacheSizeBytes = 36L * 1024L * 1024L,
-                    mediaCacheSizeBytes = 14L * 1024L * 1024L,
+                    diskCacheSizeBytes = 64L * 1024L * 1024L,
+                    mediaCacheSizeBytes = 24L * 1024L * 1024L,
                 )
                 else -> SoodohEngineConfig()
             }

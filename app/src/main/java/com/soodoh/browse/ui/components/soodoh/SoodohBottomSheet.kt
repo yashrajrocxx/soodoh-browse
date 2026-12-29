@@ -42,6 +42,8 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -67,11 +69,13 @@ fun SoodohBottomSheet(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = Soodoh.colors
+    val density = LocalDensity.current
+    val dismissThresholdPx = with(density) { 72.dp.toPx() }
+    val flingDismissVelocityPx = with(density) { 520.dp.toPx() }
     val scope = rememberCoroutineScope()
     val dragOffsetY = remember { Animatable(0f) }
     var isDragging by remember { mutableStateOf(false) }
     var rawDragY by remember { mutableFloatStateOf(0f) }
-    val activeDragY = if (isDragging) rawDragY else dragOffsetY.value
 
     LaunchedEffect(visible) {
         if (visible) {
@@ -126,7 +130,7 @@ fun SoodohBottomSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .graphicsLayer { translationY = activeDragY }
+                    .graphicsLayer { translationY = if (isDragging) rawDragY else dragOffsetY.value }
                     .shadow(
                         elevation = 16.dp,
                         shape = shape,
@@ -146,19 +150,23 @@ fun SoodohBottomSheet(
                         .fillMaxWidth()
                         .pointerInput(visible) {
                             if (!visible) return@pointerInput
+                            val vt = VelocityTracker()
                             detectVerticalDragGestures(
                                 onDragStart = {
+                                    vt.resetTracking()
                                     rawDragY = dragOffsetY.value
                                     isDragging = true
                                 },
                                 onDragEnd = {
                                     val y = rawDragY
-                                    isDragging = false
+                                    val vy = vt.calculateVelocity().y
+                                    val shouldDismiss = y > dismissThresholdPx || (vy > flingDismissVelocityPx && y > 16f)
                                     scope.launch {
                                         dragOffsetY.snapTo(y)
-                                        if (y > 110f) {
+                                        isDragging = false
+                                        if (shouldDismiss) {
+                                            // Keep dragOffsetY at release position so SheetExit slides smoothly without snap-back.
                                             onDismiss()
-                                            dragOffsetY.snapTo(0f)
                                         } else {
                                             dragOffsetY.animateTo(0f, SoodohMotion.snappySpring())
                                         }
@@ -166,15 +174,16 @@ fun SoodohBottomSheet(
                                 },
                                 onDragCancel = {
                                     val y = rawDragY
-                                    isDragging = false
                                     scope.launch {
                                         dragOffsetY.snapTo(y)
+                                        isDragging = false
                                         dragOffsetY.animateTo(0f, SoodohMotion.snappySpring())
                                     }
                                 },
                                 onVerticalDrag = { change, amt ->
                                     if (amt > 0f || rawDragY > 0f) {
                                         change.consume()
+                                        vt.addPosition(change.uptimeMillis, change.position)
                                         rawDragY = (rawDragY + amt).coerceAtLeast(0f)
                                     }
                                 },

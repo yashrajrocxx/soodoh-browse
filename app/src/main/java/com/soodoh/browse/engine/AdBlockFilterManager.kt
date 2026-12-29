@@ -293,12 +293,15 @@ object AdBlockFilterManager : SoodohAdBlocker {
         val url = request.url
         if (!url.startsWith("http://") && !url.startsWith("https://")) return null
         if (url.indexOf('?') < 0) return null
+        // Never redirect POST/PUT/PATCH/DELETE (e.g. OAuth callbacks or checkout forms).
+        val method = fastMethodLower(request.method)
+        if (method != "get" && method != "head") return null
 
         val cached = lastThreadCheck.get()
         if (cached != null && cached.url == url) {
             lastThreadCheck.set(null)
             val rewritten = cached.rewrittenUrl ?: return null
-            if (rewritten != url) {
+            if (rewritten != url && (rewritten.startsWith("http://") || rewritten.startsWith("https://"))) {
                 recordBlocked()
                 return CefriumRequestChange().redirectTo(rewritten)
             }
@@ -312,11 +315,11 @@ object AdBlockFilterManager : SoodohAdBlocker {
             url = url,
             sourceUrl = sourceUrl,
             requestType = reqType,
-            method = fastMethodLower(request.method),
+            method = method,
         ) ?: return null
         if (decision.startsWith("R:") && decision.length > 2) {
             val rewritten = decision.substring(2)
-            if (rewritten != url) {
+            if (rewritten != url && (rewritten.startsWith("http://") || rewritten.startsWith("https://"))) {
                 recordBlocked()
                 return CefriumRequestChange().redirectTo(rewritten)
             }

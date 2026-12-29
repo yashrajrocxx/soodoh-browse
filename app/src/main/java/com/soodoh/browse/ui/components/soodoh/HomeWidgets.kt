@@ -38,20 +38,27 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -84,6 +91,9 @@ import java.util.Locale
 private val WIDGET_RADIUS = 18.dp
 private val WIDGET_DOT_SIZE = 7.dp
 private val WIDGET_DOT_INSET = 14.dp
+
+/** Tracks whether the Speed Dial home surface is actively visible (not covered by full-screen overlays). */
+val LocalHomeVisible = staticCompositionLocalOf { true }
 
 /**
  * Consistent Soodoh widget card rendered inside the invisible 4-column Speed Dial grid.
@@ -146,7 +156,7 @@ fun HomeWidgetCard(
         animationSpec = SoodohMotion.snappySpring(),
         label = "widget_border",
     )
-    val elev by animateDpAsState(
+    val elevState = animateDpAsState(
         targetValue = when {
             isDragging -> 16.dp
             resizing -> 8.dp
@@ -160,12 +170,13 @@ fun HomeWidgetCard(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .shadow(
-                    elevation = elev,
-                    shape = cardShape,
-                    ambientColor = colors.shadowAmbient,
-                    spotColor = colors.shadowSpot,
-                )
+                .graphicsLayer {
+                    shadowElevation = elevState.value.toPx()
+                    shape = cardShape
+                    clip = false
+                    ambientShadowColor = colors.shadowAmbient
+                    spotShadowColor = colors.shadowSpot
+                }
                 .clip(cardShape)
                 .background(surfaceColor)
                 .border(
@@ -671,10 +682,29 @@ private fun AdBlockStatsWidgetContent(size: HomeWidgetSize) {
 private fun DigitalClockWidgetContent(size: HomeWidgetSize) {
     val colors = Soodoh.colors
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val homeVisible = LocalHomeVisible.current
     val is24h = remember(context) { DateFormat.is24HourFormat(context) }
 
+    var isResumed by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> isResumed = true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> isResumed = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) {
+    val shouldTick = homeVisible && isResumed
+    LaunchedEffect(shouldTick) {
+        if (!shouldTick) return@LaunchedEffect
         while (isActive) {
             val current = System.currentTimeMillis()
             nowMs = current

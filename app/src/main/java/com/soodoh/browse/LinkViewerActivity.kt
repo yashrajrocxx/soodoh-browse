@@ -784,7 +784,9 @@ private fun CustomTabRoot(
                                 label = if (tabState.desktopMode) "Mobile site" else "Desktop site",
                                 onClick = {
                                     menuOpen = false
-                                    session.applyDesktopMode(!tabState.desktopMode)
+                                    val next = !tabState.desktopMode
+                                    SoodohPreferences.setDesktopModeForSite(context, tabState.url, next)
+                                    session.applyDesktopMode(next, reload = true)
                                 },
                             )
                             SoodohDropdownDivider()

@@ -151,6 +151,9 @@ interface SoodohTabDelegate {
     /** HTML5 / video fullscreen state changed. */
     fun onFullscreenChanged(session: SoodohTabSession, fullscreen: Boolean) = Unit
 
+    /** Effective per-site desktop/mobile mode changed during navigation or toggle. */
+    fun onDesktopModeChanged(session: SoodohTabSession, desktopMode: Boolean) = Unit
+
     /** Chromium compositor root scroll started. */
     fun onScrollStarted(session: SoodohTabSession, scrollY: Int, maxScrollY: Int) = Unit
 
