@@ -6,7 +6,7 @@
     pure <strong>Jetpack Compose</strong> UI, and native Rust <strong>adblock-rust</strong> content blocking.
   </p>
   <p>
-    <strong>v0.3-beta</strong> &middot; Android 10+ (<code>arm64-v8a</code>) &middot; Zero Android <code>WebView</code>
+    <strong>v0.4-beta</strong> &middot; Android 10+ (<code>arm64-v8a</code>) &middot; Zero Android <code>WebView</code>
   </p>
 </div>
 
@@ -15,6 +15,32 @@
 ## Engine Note
 
 `soodoh-browse` runs a **full Chromium 158 rendering engine** embedded through **Cefrium 0.24.1** (`minSdk 29`, `targetSdk 37`, `arm64-v8a` only). It does **not** use Gecko and does **not** use Android System `WebView`.
+
+## What's New in v0.4-beta
+
+### Added
+* Adaptive top tab bar that smoothly matches dark, light, and colored websites with translucent frosted tab chips, a matching new tab button, and soft edge fades when tabs overflow.
+* Drag and drop reordering across every Speed Dial layout, including 3, 4, and 5 column grids and List view, for both shortcuts and widgets.
+* Continuous cross folder drag and drop: hold a dragged shortcut or widget at the left or right edge to switch to the adjacent folder while keeping the drag alive until you place it where you want.
+* Smooth spring animations when resizing widgets across 1x2, 2x2, and 2x4 sizes in both Grid and List views.
+* Side panel extension fallback so extensions without a standard popup can still open.
+* Native popup bridge so extension options, dashboards, and external links open reliably as full tabs, and closing an extension popup dismisses the sheet smoothly.
+
+### Improved
+* Redesigned floating bottom bar with larger, bolder Home, Search, and menu icons and a cleaner unified floating shape.
+* Smoother swipe down dismissal for the address sheet with velocity flick support.
+* Minimal redesigned shortcut editor with a compact inline preview, full width Name and URL fields, folder chips, and automatic tile styling (removed manual tile color swatches).
+* Redesigned offline screen without a harsh background box, featuring a calm sleepy companion animation and pulsing signal arcs.
+* Smaller and faster release app after tightening code shrinking (single 8.89 MB DEX, zero Kotlin warnings, zero R8 warnings).
+
+### Fixed
+* Two 1x2 widgets now stack vertically beside a 2x2 widget in List view with matching top, bottom, and side alignment across pages.
+* Fixed the 2x2 Clock widget bottom clipping in List view.
+* Fixed List view scrolling slightly before dragging starts and stopped the dropdown menu from staying open while dragging a shortcut or widget.
+* Fixed YouTube Shorts and Reels bottom bar hiding and showing smoothly on swipe up and down, and removed lag when opening Shorts.
+* Fixed extension popups getting clipped behind playing videos and fixed opening nested extension pages such as the uBlock Origin Lite dashboard.
+* Fixed uBlock Origin Lite showing "not a website" over active web pages so the popup now recognizes the current site.
+* Fixed stale build configuration and removed unused code paths across the UI and engine.
 
 ## What's New in v0.3-beta
 
@@ -104,7 +130,7 @@ Measured from release builds on an `arm64-v8a` Android test device (`CPH2707`):
 | Metric | Measured Value |
 | --- | --- |
 | Cold launch (`am start -W`, `TotalTime`, `v0.1-beta`) | `424 ms - 529 ms` (`833 ms` first cold start after install) |
-| Release APK size (`v0.2-beta`, `arm64-v8a`, R8 full mode) | `150.5 MB` (`157,830,460` bytes, includes Chromium 158 + native codecs + Rust shields) |
+| Release APK size (`v0.4-beta`, `arm64-v8a`, R8 full mode) | `115 MB` (single `8.89 MB` DEX, Chromium 158 + native codecs + Rust shields) |
 | Native Rust shield library (`libsoodoh_adblock.so`) | `2.9 MB` (stripped, `opt-level = 3`, `lto = "fat"`, `panic = "abort"`) |
 | Compiled filter set (default enabled lists) | `~216k` rules |
 | Serialized FlatBuffer cache (`compiled_engine.dat`) | `10.8 MB` (zero-copy `deserialize_from_owner`, SeaHash checksum verified) |
@@ -205,5 +231,5 @@ Prebuilt `arm64-v8a` beta APKs are published on [GitHub Releases](https://github
 
 ## Versioning & License
 
-Current release: **`v0.3-beta`** (`versionCode 104`).
+Current release: **`v0.4-beta`** (`versionCode 105`).
 The native Rust ad-block bridge (`native-adblock/`) uses `adblock-rust` under **MPL-2.0**.

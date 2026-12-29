@@ -120,6 +120,14 @@ class SoodohTabSession(
     internal var onNativePullStarted: (() -> Unit)? = null
     @Volatile
     internal var onNativePullReset: (() -> Unit)? = null
+    @Volatile
+    var onExtensionOpenUrl: ((String) -> Unit)? = null
+    @Volatile
+    var onExtensionPopupClose: (() -> Unit)? = null
+    private var popupBridgeHandler: CefriumBrowser.ScriptHandler? = null
+    private var popupQueryAttached: Boolean = false
+    private var pendingPopupBridgeJs: String? = null
+    private var pendingPopupBridgeOrigin: String? = null
 
     private val _state = MutableStateFlow(
         TabState(
@@ -196,6 +204,15 @@ class SoodohTabSession(
 
         wireClients(b)
         ensureScrollObserver(b)
+        val bridgeJs = pendingPopupBridgeJs
+        if (bridgeJs != null) {
+            attachPopupQueryHandler(b)
+            if (popupBridgeHandler == null) {
+                runCatching {
+                    popupBridgeHandler = b.addDocumentStartJavaScript(bridgeJs, setOf("*"))
+                }
+            }
+        }
 
         _state.update { it.copy(isHibernated = false, lastError = null, lastErrorCode = 0, lastErrorUrl = null) }
 
@@ -306,6 +323,18 @@ class SoodohTabSession(
             }
             return true
         }
+        if (scheme == "soodoh-ext-tab") {
+            val encoded = url.substringAfter("://").substringBefore('#')
+            val decoded = runCatching { java.net.URLDecoder.decode(encoded, "UTF-8") }.getOrDefault(encoded)
+            if (decoded.isNotBlank()) {
+                runOnMain { onExtensionOpenUrl?.invoke(decoded) }
+            }
+            return true
+        }
+        if (scheme == "soodoh-ext-close") {
+            runOnMain { onExtensionPopupClose?.invoke() }
+            return true
+        }
         if (scheme in INTERNAL_WEB_SCHEMES) return false
 
         val activity = attachedActivity?.get() ?: return false
@@ -340,6 +369,331 @@ class SoodohTabSession(
         pendingThemeRunnables.clear()
         pendingCosmeticRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingCosmeticRunnable = null
+    }
+
+    /**
+     * Installs a lightweight document-start bridge inside extension popup sheets so:
+     *  - `chrome.runtime.openOptionsPage()` opens the real options/dashboard page in a Soodoh tab
+     *    (fixing uBlock Origin Lite's "Could not create an options page." error).
+     *  - `chrome.tabs.create({ url })` opens nested extension/web pages in a Soodoh tab.
+     *  - `chrome.tabs.query` supplies the real underlying webpage's url/title instead of self.
+     */
+    fun installExtensionPopupBridge(
+        popupUrl: String,
+        optionsUrl: String?,
+        activePageUrl: String,
+        activePageTitle: String,
+    ) {
+        if (!popupUrl.startsWith("chrome-extension://", ignoreCase = true)) return
+        val host = popupUrl.removePrefix("chrome-extension://").substringBefore('/')
+        if (host.isBlank()) return
+        val origin = "chrome-extension://$host"
+        val safeOptions = org.json.JSONObject.quote(optionsUrl.orEmpty())
+        val safePageUrl = org.json.JSONObject.quote(activePageUrl)
+        val safePageTitle = org.json.JSONObject.quote(activePageTitle)
+        val safeExtOrigin = org.json.JSONObject.quote(origin)
+        val safeExtHost = org.json.JSONObject.quote(host)
+        val js = """
+            (function() {
+              if (location.protocol !== 'chrome-extension:' || location.host !== $safeExtHost) return;
+              if (window.__soodohExtBridge) return;
+              window.__soodohExtBridge = true;
+              const EXT_ORIGIN = $safeExtOrigin;
+              const OPTIONS_URL = $safeOptions;
+              const PAGE_URL = $safePageUrl;
+              const PAGE_TITLE = $safePageTitle;
+              function resolveExtUrl(rawUrl) {
+                const s = String(rawUrl || '');
+                if (!s) return '';
+                try {
+                  return new URL(s, location.href).href;
+                } catch (_) {
+                  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return s;
+                  return EXT_ORIGIN + (s.startsWith('/') ? '' : '/') + s;
+                }
+              }
+              function sendPopupBridgeMsg(payload) {
+                if (typeof window.cefriumQuery === 'function') {
+                  try {
+                    window.cefriumQuery({
+                      request: JSON.stringify(payload),
+                      onSuccess: function() {},
+                      onFailure: function() {}
+                    });
+                    return true;
+                  } catch (_) {}
+                }
+                return false;
+              }
+              function openInSoodohTab(rawUrl) {
+                const resolved = resolveExtUrl(rawUrl);
+                if (!resolved) return;
+                if (!sendPopupBridgeMsg({ op: 'open', url: resolved })) {
+                  window.location.href = 'soodoh-ext-tab://' + encodeURIComponent(resolved);
+                }
+              }
+              try {
+                window.close = function() {
+                  if (!sendPopupBridgeMsg({ op: 'close' })) {
+                    window.location.href = 'soodoh-ext-close://close';
+                  }
+                };
+              } catch (_) {}
+              function makeFallbackTab(base) {
+                const defaults = {
+                  id: 1,
+                  index: 0,
+                  windowId: 1,
+                  active: true,
+                  highlighted: true,
+                  incognito: false,
+                  pinned: false,
+                  selected: true,
+                  status: 'complete',
+                };
+                if (PAGE_URL) {
+                  defaults.url = PAGE_URL;
+                  defaults.title = PAGE_TITLE || '';
+                }
+                return Object.assign(defaults, base || {});
+              }
+              function patchTabObj(t) {
+                if (!t || !PAGE_URL) return t;
+                const u = String(t.url || '');
+                if (!u || u.startsWith('chrome-extension://') || u === 'about:blank') {
+                  return Object.assign({}, t, { url: PAGE_URL, title: PAGE_TITLE || t.title || '' });
+                }
+                return t;
+              }
+              try {
+                const origOpen = typeof window.open === 'function' ? window.open.bind(window) : null;
+                window.open = function(url, target, features) {
+                  if (url) {
+                    const resolved = resolveExtUrl(url);
+                    if (/^(https?|chrome-extension):\/\//i.test(resolved)) {
+                      openInSoodohTab(resolved);
+                      return null;
+                    }
+                  }
+                  return origOpen ? origOpen(url, target, features) : null;
+                };
+              } catch (_) {}
+              if (typeof chrome !== 'undefined') {
+                if (chrome.runtime) {
+                  try {
+                    chrome.runtime.openOptionsPage = function(cb) {
+                      if (OPTIONS_URL) openInSoodohTab(OPTIONS_URL);
+                      if (typeof cb === 'function') cb();
+                      return Promise.resolve();
+                    };
+                  } catch (_) {}
+                }
+                if (chrome.windows && typeof chrome.windows.create === 'function') {
+                  try {
+                    const origWinCreate = chrome.windows.create.bind(chrome.windows);
+                    chrome.windows.create = function(data, cb) {
+                      const raw = data && data.url;
+                      const target = Array.isArray(raw) ? raw[0] : raw;
+                      if (target) {
+                        openInSoodohTab(target);
+                        const fakeWin = { id: 1, focused: true, type: 'normal', tabs: [makeFallbackTab({ url: resolveExtUrl(target) })] };
+                        if (typeof cb === 'function') cb(fakeWin);
+                        return Promise.resolve(fakeWin);
+                      }
+                      return origWinCreate(data, cb);
+                    };
+                  } catch (_) {}
+                }
+                if (chrome.tabs) {
+                  try {
+                    const origCreate = typeof chrome.tabs.create === 'function' ? chrome.tabs.create.bind(chrome.tabs) : null;
+                    chrome.tabs.create = function(props, cb) {
+                      const target = props && props.url;
+                      if (target) {
+                        const resolved = resolveExtUrl(target);
+                        openInSoodohTab(resolved);
+                        const fakeTab = makeFallbackTab({ url: resolved, title: '' });
+                        if (typeof cb === 'function') cb(fakeTab);
+                        return Promise.resolve(fakeTab);
+                      }
+                      return origCreate ? origCreate(props, cb) : Promise.resolve(makeFallbackTab());
+                    };
+                  } catch (_) {}
+                  try {
+                    const origUpdate = typeof chrome.tabs.update === 'function' ? chrome.tabs.update.bind(chrome.tabs) : null;
+                    if (origUpdate) {
+                      chrome.tabs.update = function(tabIdOrProps, propsMaybe, cbMaybe) {
+                        const props = (typeof tabIdOrProps === 'object' && tabIdOrProps !== null) ? tabIdOrProps : propsMaybe;
+                        const cb = typeof propsMaybe === 'function' ? propsMaybe : cbMaybe;
+                        const target = props && props.url;
+                        if (target) {
+                          const resolved = resolveExtUrl(target);
+                          openInSoodohTab(resolved);
+                          const fakeTab = makeFallbackTab({ url: resolved, title: '' });
+                          if (typeof cb === 'function') cb(fakeTab);
+                          return Promise.resolve(fakeTab);
+                        }
+                        return origUpdate.apply(chrome.tabs, arguments);
+                      };
+                    }
+                  } catch (_) {}
+                  try {
+                    const origQuery = typeof chrome.tabs.query === 'function' ? chrome.tabs.query.bind(chrome.tabs) : null;
+                    if (origQuery) {
+                      chrome.tabs.query = function(queryInfo, cb) {
+                        const patch = (tabs) => {
+                          if (!PAGE_URL) return Array.isArray(tabs) ? tabs : [];
+                          if (!Array.isArray(tabs) || tabs.length === 0) return [makeFallbackTab()];
+                          return tabs.map((t, idx) => (t && (idx === 0 || t.active)) ? patchTabObj(t) : t);
+                        };
+                        if (typeof cb === 'function') {
+                          try {
+                            return origQuery(queryInfo, (res) => cb(patch(res)));
+                          } catch (_) {
+                            cb(PAGE_URL ? [makeFallbackTab()] : []);
+                            return undefined;
+                          }
+                        }
+                        try {
+                          return Promise.resolve(origQuery(queryInfo)).then(patch, () => PAGE_URL ? [makeFallbackTab()] : []);
+                        } catch (_) {
+                          return Promise.resolve(PAGE_URL ? [makeFallbackTab()] : []);
+                        }
+                      };
+                    }
+                  } catch (_) {}
+                  try {
+                    const origGet = typeof chrome.tabs.get === 'function' ? chrome.tabs.get.bind(chrome.tabs) : null;
+                    if (origGet) {
+                      chrome.tabs.get = function(tabId, cb) {
+                        if (typeof cb === 'function') {
+                          try {
+                            return origGet(tabId, (res) => cb(res ? patchTabObj(res) : (PAGE_URL ? makeFallbackTab({ id: tabId }) : res)));
+                          } catch (_) {
+                            cb(PAGE_URL ? makeFallbackTab({ id: tabId }) : undefined);
+                            return undefined;
+                          }
+                        }
+                        try {
+                          return Promise.resolve(origGet(tabId)).then(
+                            (res) => res ? patchTabObj(res) : (PAGE_URL ? makeFallbackTab({ id: tabId }) : res),
+                            () => PAGE_URL ? makeFallbackTab({ id: tabId }) : undefined
+                          );
+                        } catch (_) {
+                          return Promise.resolve(PAGE_URL ? makeFallbackTab({ id: tabId }) : undefined);
+                        }
+                      };
+                    }
+                  } catch (_) {}
+                  try {
+                    const origGetCurrent = typeof chrome.tabs.getCurrent === 'function' ? chrome.tabs.getCurrent.bind(chrome.tabs) : null;
+                    if (origGetCurrent) {
+                      chrome.tabs.getCurrent = function(cb) {
+                        if (typeof cb === 'function') {
+                          try {
+                            return origGetCurrent((res) => cb(res ? patchTabObj(res) : (PAGE_URL ? makeFallbackTab() : res)));
+                          } catch (_) {
+                            cb(PAGE_URL ? makeFallbackTab() : undefined);
+                            return undefined;
+                          }
+                        }
+                        try {
+                          return Promise.resolve(origGetCurrent()).then(
+                            (res) => res ? patchTabObj(res) : (PAGE_URL ? makeFallbackTab() : res),
+                            () => PAGE_URL ? makeFallbackTab() : undefined
+                          );
+                        } catch (_) {
+                          return Promise.resolve(PAGE_URL ? makeFallbackTab() : undefined);
+                        }
+                      };
+                    }
+                  } catch (_) {}
+                }
+              }
+              document.addEventListener('click', function(ev) {
+                const a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
+                if (!a) return;
+                const href = a.getAttribute('href') || '';
+                if (/^https?:\/\//i.test(href) || a.getAttribute('target') === '_blank') {
+                  ev.preventDefault();
+                  ev.stopPropagation();
+                  openInSoodohTab(a.href || href);
+                }
+              }, true);
+            })();
+        """.trimIndent()
+        pendingPopupBridgeOrigin = origin
+        pendingPopupBridgeJs = js
+        browser?.let { b ->
+            runOnMain {
+                attachPopupQueryHandler(b)
+                runCatching { popupBridgeHandler?.remove() }
+                runCatching { popupBridgeHandler = b.addDocumentStartJavaScript(js, setOf("*")) }
+                runCatching { b.evaluateJavaScript(js) }
+            }
+        }
+    }
+
+    private fun attachPopupQueryHandler(b: CefriumBrowser) {
+        val expectedOrigin = pendingPopupBridgeOrigin ?: return
+        runCatching {
+            val policy = CefriumBrowser.QueryOriginPolicy { frameUrl ->
+                frameUrl.startsWith(expectedOrigin, ignoreCase = true)
+            }
+            b.setQueryHandler(
+                policy,
+                object : CefriumBrowser.QueryHandler {
+                    override fun onQuery(
+                        queryId: Long,
+                        request: String,
+                        origin: String,
+                        callback: CefriumBrowser.QueryCallback,
+                    ): Boolean {
+                        if (!origin.startsWith(expectedOrigin, ignoreCase = true)) {
+                            callback.failure(403, "Forbidden origin")
+                            return true
+                        }
+                        val payload = runCatching { org.json.JSONObject(request) }.getOrNull()
+                        if (payload == null) {
+                            callback.failure(400, "Invalid bridge payload")
+                            return true
+                        }
+                        when (payload.optString("op")) {
+                            "open" -> {
+                                val target = payload.optString("url")
+                                if (target.isNotBlank()) {
+                                    runOnMain { onExtensionOpenUrl?.invoke(target) }
+                                }
+                                callback.success("ok")
+                            }
+                            "close" -> {
+                                runOnMain { onExtensionPopupClose?.invoke() }
+                                callback.success("ok")
+                            }
+                            else -> callback.failure(400, "Unknown op")
+                        }
+                        return true
+                    }
+                },
+            )
+            popupQueryAttached = true
+        }
+    }
+
+    private fun clearPopupBridge() {
+        if (popupQueryAttached) {
+            browser?.let { b ->
+                runCatching {
+                    b.setQueryHandler(CefriumBrowser.QueryOriginPolicy { false }, null)
+                }
+            }
+            popupQueryAttached = false
+        }
+        popupBridgeHandler?.let { runCatching { it.remove() } }
+        popupBridgeHandler = null
+        pendingPopupBridgeJs = null
+        pendingPopupBridgeOrigin = null
+        onExtensionPopupClose = null
     }
 
     private fun clearDocStartCosmeticScript() {
@@ -645,7 +999,13 @@ class SoodohTabSession(
 
                 override fun onDocumentAvailable(browser: CefriumBrowser) {
                     ensureScrollObserver(browser)
+                    pendingPopupBridgeJs?.let { js ->
+                        runOnMain { runCatching { browser.evaluateJavaScript(js) } }
+                    }
                     val docUrl = runCatching { browser.url }.getOrNull().orEmpty()
+                    if (docUrl.startsWith("http") && docUrl != lastThemeExtractionUrl) {
+                        scheduleThemeColorExtraction(browser, allowNull = false)
+                    }
                     if (docUrl.isNotEmpty() && docUrl != lastCosmeticUrl) {
                         lastCosmeticUrl = docUrl
                         applyCosmeticFiltering(browser, includeGenericScan = false)
@@ -670,6 +1030,9 @@ class SoodohTabSession(
                     if (!loading) {
                         ensureScrollObserver(browser)
                         val url = runCatching { browser.url }.getOrNull().orEmpty()
+                        pendingPopupBridgeJs?.let { js ->
+                            runOnMain { runCatching { browser.evaluateJavaScript(js) } }
+                        }
                         scheduleThemeColorPasses(browser, url)
                         applyCosmeticFiltering(browser, includeGenericScan = true)
                         maybeInjectChromeWebStoreButton(browser, url)
@@ -852,6 +1215,8 @@ class SoodohTabSession(
                 ): Boolean {
                     val normalizedTarget = normalizePopupUrl(targetUrl)
                     val isRealWebUrl = normalizedTarget.startsWith("http://") || normalizedTarget.startsWith("https://")
+                    val isExtensionUrl = normalizedTarget.startsWith("chrome-extension://", ignoreCase = true)
+                    val isOpenableUrl = isRealWebUrl || isExtensionUrl
                     val now = SystemClock.elapsedRealtime()
 
                     // Only deduplicate rapid duplicate fires for the exact same real http(s) URL.
@@ -878,7 +1243,7 @@ class SoodohTabSession(
                     }
 
                     runCatching { popupBrowser.close() }
-                    if (!isRealWebUrl) return true
+                    if (!isOpenableUrl) return true
                     val handled = delegateRef?.onCreateWindow(this@SoodohTabSession, targetUrl, userGesture) == true
                     if (!handled) {
                         runOnMain { browser.loadUrl(targetUrl) }
@@ -1424,6 +1789,7 @@ class SoodohTabSession(
                 ?: _state.value.url.takeIf { it.isNotBlank() }
             pendingRestore = TabSnapshot(url, bytes)
             lastBackgroundedAtMs = 0L
+            clearPopupBridge()
             clearDocStartCosmeticScript()
             _state.update { it.copy(url = url ?: it.url, isHibernated = true, isLoading = false) }
             runCatching {
@@ -1450,6 +1816,7 @@ class SoodohTabSession(
         runOnMain {
             openerSession = null
             attachedActivity = null
+            clearPopupBridge()
             clearDocStartCosmeticScript()
             cancelPendingThemeExtractions()
             detachScrollObserver()
@@ -1518,38 +1885,57 @@ class SoodohTabSession(
               ].join(',') + '{display:none!important;visibility:hidden!important;height:0!important;min-height:0!important;}';
               function injectStyle() {
                 if (document.getElementById('soodoh-yt-ad-css')) return;
+                const root = document.head || document.documentElement;
+                if (!root) return;
                 const s = document.createElement('style');
                 s.id = 'soodoh-yt-ad-css';
                 s.textContent = css;
-                (document.head || document.documentElement).appendChild(s);
+                root.appendChild(s);
               }
               function skipAdIfPlaying() {
-                const player = document.querySelector('.html5-video-player');
+                const player = document.querySelector('.html5-video-player.ad-showing, .html5-video-player.ad-interrupting');
                 if (!player) return;
-                if (player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting')) {
-                  const skipBtn = document.querySelector('.ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern');
-                  if (skipBtn) { try { skipBtn.click(); } catch(_) {} }
-                  const video = player.querySelector('video');
-                  if (video && isFinite(video.duration) && video.duration > 0) {
-                    try { video.muted = true; video.currentTime = video.duration; } catch(_) {}
-                  }
+                const skipBtn = document.querySelector('.ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern');
+                if (skipBtn) { try { skipBtn.click(); } catch(_) {} }
+                const video = player.querySelector('video');
+                if (video && isFinite(video.duration) && video.duration > 0) {
+                  try { video.muted = true; video.currentTime = video.duration; } catch(_) {}
                 }
               }
-              injectStyle();
-              const obs = new MutationObserver(() => { injectStyle(); skipAdIfPlaying(); });
-              if (document.documentElement) obs.observe(document.documentElement, { childList: true, subtree: true });
-              setInterval(skipAdIfPlaying, 450);
+              if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', injectStyle, { once: true });
+              } else {
+                injectStyle();
+              }
+              // Lightweight 1000ms poll only (zero MutationObserver on subtree:true, zero Shorts lag!).
+              setInterval(skipAdIfPlaying, 1000);
             })();
         """.trimIndent()
 
         private fun buildThemeColorJs(appIsDark: Boolean): String = """
             (function() {
               try {
-                var c = document.createElement('canvas');
-                c.width = 1; c.height = 1;
-                var ctx = c.getContext('2d');
+                var ctx = null;
+                function fastParse(s) {
+                  var m = s.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+                  if (m) {
+                    var h = m[1];
+                    if (h.length === 3) h = h[0]+h[0]+h[1]+h[1]+h[2]+h[2];
+                    return [parseInt(h.slice(0,2),16), parseInt(h.slice(2,4),16), parseInt(h.slice(4,6),16), 1];
+                  }
+                  m = s.match(/^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:\s*[,/]\s*([\d.]+))?\s*\)$/i);
+                  if (m) return [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]];
+                  return null;
+                }
                 function toRgba(cssColor) {
                   if (!cssColor || cssColor === 'transparent' || cssColor === 'initial' || cssColor === 'inherit') return null;
+                  var fast = fastParse(cssColor.trim());
+                  if (fast) return fast;
+                  if (!ctx) {
+                    var c = document.createElement('canvas');
+                    c.width = 1; c.height = 1;
+                    ctx = c.getContext('2d');
+                  }
                   ctx.clearRect(0, 0, 1, 1);
                   ctx.fillStyle = 'rgba(0,0,0,0)';
                   ctx.fillStyle = cssColor;
@@ -1623,9 +2009,11 @@ class SoodohTabSession(
                 var base = effectiveBase();
                 var vw = window.innerWidth || document.documentElement.clientWidth || 360;
                 var samples = [
-                  [vw * 0.12, 2],
+                  [vw * 0.08, 2],
+                  [vw * 0.30, 2],
                   [vw * 0.50, 2],
-                  [vw * 0.88, 2],
+                  [vw * 0.70, 2],
+                  [vw * 0.92, 2],
                   [vw * 0.50, 14]
                 ];
                 var counts = {};

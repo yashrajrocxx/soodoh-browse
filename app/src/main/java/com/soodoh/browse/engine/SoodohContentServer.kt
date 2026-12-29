@@ -101,7 +101,7 @@ object SoodohContentServer : CefriumContentServer {
 
     /**
      * Port of soodoh-ui's 3D-extruded 12x10 boxy pixel companion (VoiceBlobCanvas.tsx).
-     * mode = 'idle' (warm lively companion on /info) or 'offline' (muted sleepy companion with signal dots on /offline).
+     * mode = 'idle' (warm lively companion on /info) or 'offline' (redesigned disconnected companion on /offline).
      */
     private fun boxyAvatarScript(mode: String, dark: Boolean): String = """
         (function() {
@@ -125,7 +125,7 @@ object SoodohContentServer : CefriumContentServer {
             '...BBBBDD...',
           ];
           const GW = 12, GH = 10, PU = 9;
-          const LW = 176, LH = 148;
+          const LW = 192, LH = 168;
           canvas.width = LW;
           canvas.height = LH;
 
@@ -137,17 +137,21 @@ object SoodohContentServer : CefriumContentServer {
 
           const palette = MODE === 'offline'
             ? (IS_DARK
-              ? { bevel:'#8f8b84', face:'#cac7c0', highlight:'#dedbd4', innerSide:'#a09c94', side:'#636059', eye:'#35332f', mouth:'#85817a', shadow:'rgba(0,0,0,0.36)' }
-              : { bevel:'#918d84', face:'#d6d3cb', highlight:'#eae8e2', innerSide:'#a39f96', side:'#68645d', eye:'#3b3934', mouth:'#8a867e', shadow:'rgba(24,24,23,0.14)' })
+              ? { bevel:'#525252', face:'#2d2d2d', highlight:'#3f3f3f', innerSide:'#363636', side:'#1f1f1f', eye:'#d4d4d4', mouth:'#808080', shadow:'rgba(0,0,0,0.48)', accent:'#fa500f' }
+              : { bevel:'#b8b8b8', face:'#e8e8e8', highlight:'#f7f7f7', innerSide:'#cfcfcf', side:'#999999', eye:'#2b2b2b', mouth:'#6b6b6b', shadow:'rgba(0,0,0,0.12)', accent:'#fa500f' })
             : (IS_DARK
-              ? { bevel:'#ff8a55', face:'#ffd6be', highlight:'#fff1e8', innerSide:'#ff7034', side:'#fa500f', eye:'#461400', mouth:'#f37d4a', shadow:'rgba(0,0,0,0.38)' }
-              : { bevel:'#ff8147', face:'#ffd5bc', highlight:'#fff0e6', innerSide:'#ff6c2e', side:'#fa500f', eye:'#461400', mouth:'#ef7642', shadow:'rgba(250,80,15,0.18)' });
+              ? { bevel:'#ff8a55', face:'#ffd6be', highlight:'#fff1e8', innerSide:'#ff7034', side:'#fa500f', eye:'#461400', mouth:'#f37d4a', shadow:'rgba(0,0,0,0.38)', accent:'#fa500f' }
+              : { bevel:'#ff8147', face:'#ffd5bc', highlight:'#fff0e6', innerSide:'#ff6c2e', side:'#fa500f', eye:'#461400', mouth:'#ef7642', shadow:'rgba(250,80,15,0.18)', accent:'#fa500f' });
 
           let hop = 0, hopVel = 0, tapImpulse = 0;
+          let ripple = 0;
           let last = performance.now();
           let t = 0;
 
-          canvas.addEventListener('click', () => { tapImpulse = 1; });
+          canvas.addEventListener('click', () => {
+            tapImpulse = 1;
+            ripple = 1;
+          });
 
           function frame(now) {
             const dt = Math.min(0.04, Math.max(0.004, (now - last) / 1000));
@@ -155,30 +159,30 @@ object SoodohContentServer : CefriumContentServer {
             t += dt;
 
             if (tapImpulse > 0) {
-              hopVel = MODE === 'offline' ? -80 : -155;
+              hopVel = MODE === 'offline' ? -110 : -165;
               tapImpulse = 0;
             }
-            // Spring physics back to rest
-            const k = 180, d = 14;
+            if (ripple > 0) ripple = Math.max(0, ripple - dt * 1.9);
+
+            const k = 175, d = 13;
             hopVel += (-k * hop - d * hopVel) * dt;
             hop += hopVel * dt;
 
             const isOffline = MODE === 'offline';
             const bob = isOffline
-              ? Math.sin(t * 1.45) * 3.0 + hop
+              ? Math.sin(t * 1.35) * 3.5 + hop
               : Math.sin(t * 2.2) * 4.5 + hop;
             const sway = isOffline
-              ? Math.sin(t * 0.9) * 2.2
+              ? Math.sin(t * 0.72) * 3.0
               : Math.sin(t * 1.1) * 1.2;
 
-            const stretch = Math.max(-0.1, Math.min(0.14, -hopVel / 900));
-            const sx = 1 - stretch * 0.65;
+            const stretch = Math.max(-0.1, Math.min(0.14, -hopVel / 920));
+            const sx = 1 - stretch * 0.6;
             const sy = 1 + stretch;
 
-            // Blinking & gaze
             const blinkCycle = t % 6.4;
             const isBlink = isOffline
-              ? (Math.sin(t * 1.2) > -0.35)
+              ? ((blinkCycle > 2.2 && blinkCycle < 2.65) || (blinkCycle > 5.0 && blinkCycle < 5.22))
               : ((blinkCycle > 2.9 && blinkCycle < 3.06) || (blinkCycle > 5.7 && blinkCycle < 5.83));
 
             let gx = 0, gy = 0;
@@ -189,7 +193,10 @@ object SoodohContentServer : CefriumContentServer {
               else if (step === 4) { gx = 1; gy = -0.6; }
               else if (step === 5) { gx = -0.6; gy = -0.4; }
             } else {
-              gy = 0.6;
+              const step = Math.floor(t / 2.6) % 4;
+              if (step === 1) { gx = -0.9; gy = 0.5; }
+              else if (step === 2) { gx = 0.9; gy = 0.5; }
+              else { gx = 0; gy = 0.7; }
             }
 
             sctx.clearRect(0, 0, sw, sh);
@@ -211,9 +218,13 @@ object SoodohContentServer : CefriumContentServer {
             const lx = Math.max(3, Math.min(5, Math.round(4 + gx)));
             const rx = Math.max(5, Math.min(7, Math.round(6 + gx)));
             sctx.fillStyle = palette.eye;
-            if (isBlink) {
-              sctx.fillRect(lx * PU, Math.round((eyeY + 0.4) * PU), PU, Math.max(3, Math.round(0.42 * PU)));
-              sctx.fillRect(rx * PU, Math.round((eyeY + 0.4) * PU), PU, Math.max(3, Math.round(0.42 * PU)));
+            if (isOffline && !isBlink) {
+              // Expressive pixel "sleepy / disconnected" half-lidded eyes
+              sctx.fillRect(lx * PU, Math.round((eyeY + 0.35) * PU), PU, Math.round(0.68 * PU));
+              sctx.fillRect(rx * PU, Math.round((eyeY + 0.35) * PU), PU, Math.round(0.68 * PU));
+            } else if (isBlink) {
+              sctx.fillRect(lx * PU, Math.round((eyeY + 0.45) * PU), PU, Math.max(3, Math.round(0.4 * PU)));
+              sctx.fillRect(rx * PU, Math.round((eyeY + 0.45) * PU), PU, Math.max(3, Math.round(0.4 * PU)));
             } else {
               sctx.fillRect(lx * PU, eyeY * PU, PU, PU);
               sctx.fillRect(rx * PU, eyeY * PU, PU, PU);
@@ -222,7 +233,10 @@ object SoodohContentServer : CefriumContentServer {
             const mx = (lx + rx) / 2;
             sctx.fillStyle = palette.mouth;
             if (isOffline) {
-              sctx.fillRect(Math.round(mx * PU), Math.round((eyeY + 1.55) * PU), PU, Math.max(3, Math.round(0.42 * PU)));
+              // Soft pixel downturned mouth
+              sctx.fillRect(Math.round((mx - 0.1) * PU), Math.round((eyeY + 1.45) * PU), Math.round(1.2 * PU), Math.max(3, Math.round(0.38 * PU)));
+              sctx.fillRect(Math.round((mx - 0.45) * PU), Math.round((eyeY + 1.75) * PU), Math.round(0.45 * PU), Math.max(3, Math.round(0.36 * PU)));
+              sctx.fillRect(Math.round((mx + 1.0) * PU), Math.round((eyeY + 1.75) * PU), Math.round(0.45 * PU), Math.max(3, Math.round(0.36 * PU)));
             } else {
               sctx.fillRect(Math.round(mx * PU), Math.round((eyeY + 1.2) * PU), PU, Math.round(0.9 * PU));
             }
@@ -230,8 +244,8 @@ object SoodohContentServer : CefriumContentServer {
             ctx.clearRect(0, 0, LW, LH);
             ctx.imageSmoothingEnabled = false;
 
-            const baseBottom = 130;
-            const shadowY = 138;
+            const baseBottom = 148;
+            const shadowY = 156;
             const lift = Math.max(0.75, Math.min(1.12, 1 + bob / 44));
             const shW = Math.round(80 * lift);
             const shX = Math.round(LW / 2 + sway * 0.5 - shW / 2);
@@ -240,6 +254,20 @@ object SoodohContentServer : CefriumContentServer {
             ctx.fillRect(shX + 8, shadowY - 2, shW - 16, 2);
             ctx.fillRect(shX + 8, shadowY + 6, shW - 16, 2);
 
+            // Tap ripple ring
+            if (ripple > 0.01) {
+              const rProg = 1 - ripple;
+              ctx.save();
+              ctx.strokeStyle = palette.accent;
+              ctx.globalAlpha = ripple * 0.45;
+              ctx.lineWidth = 2.5;
+              ctx.beginPath();
+              ctx.ellipse(LW / 2 + sway, shadowY + 3, 28 + rProg * 42, 6 + rProg * 8, 0, 0, Math.PI * 2);
+              ctx.stroke();
+              ctx.restore();
+            }
+
+            // Blit boxy sprite
             ctx.save();
             ctx.translate(Math.round(LW / 2 + sway), Math.round(baseBottom + bob));
             ctx.scale(sx, sy);
@@ -247,19 +275,28 @@ object SoodohContentServer : CefriumContentServer {
             ctx.drawImage(sprite, -sw / 2, -sh, sw, sh);
             ctx.restore();
 
-            // Offline floating signal-lost pixel dots
+            // Offline pulsing signal arcs above the companion (no awkward side dots)
             if (isOffline) {
-              const bx = Math.round(LW / 2 + sway + sw / 2 - 20);
-              const by = Math.round(baseBottom + bob - sh - 10);
-              const active = Math.floor(t * 2.2) % 3;
+              const cx = LW / 2 + sway;
+              const cy = baseBottom + bob - sh - 8;
+              ctx.save();
+              ctx.lineCap = 'round';
               for (let i = 0; i < 3; i++) {
-                const sz = 6 + i * 2;
-                const offY = i === active ? -4 : 0;
-                ctx.fillStyle = i === active ? '#fa500f' : palette.bevel;
-                ctx.globalAlpha = i === active ? 0.95 : 0.45;
-                ctx.fillRect(bx + i * 11, by - i * 4 + offY, sz, sz);
+                const wavePhase = (t * 1.15 - i * 0.28) % 1.8;
+                const active = wavePhase >= 0 && wavePhase < 0.72;
+                const rad = 12 + i * 10;
+                ctx.beginPath();
+                ctx.arc(cx, cy + 8, rad, -Math.PI * 0.74, -Math.PI * 0.26);
+                ctx.lineWidth = 3.2;
+                ctx.strokeStyle = active ? palette.accent : palette.bevel;
+                ctx.globalAlpha = active ? (1 - wavePhase / 0.72) * 0.9 : (IS_DARK ? 0.28 : 0.35);
+                ctx.stroke();
               }
-              ctx.globalAlpha = 1;
+              // Crisp tiny slash dot at signal origin
+              ctx.globalAlpha = 0.85 + Math.sin(t * 3.0) * 0.15;
+              ctx.fillStyle = palette.accent;
+              ctx.fillRect(Math.round(cx - 3), Math.round(cy + 1), 6, 6);
+              ctx.restore();
             }
 
             requestAnimationFrame(frame);
@@ -443,42 +480,50 @@ object SoodohContentServer : CefriumContentServer {
                 body {
                   margin: 0; min-height: 100vh;
                   display: flex; align-items: center; justify-content: center;
-                  padding: 24px;
+                  padding: 32px 28px 96px;
                   font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
                   background: var(--bg); color: var(--text);
                 }
-                .card {
-                  max-width: 390px; width: 100%;
-                  background: var(--card);
-                  border: 1px solid var(--border);
-                  border-radius: 22px;
-                  padding: 30px 24px 26px;
+                .wrap {
+                  max-width: 340px; width: 100%;
                   text-align: center;
                 }
                 .avatar {
-                  width: 112px; height: 94px;
+                  width: 148px; height: 130px;
                   image-rendering: pixelated;
                   cursor: pointer;
                   -webkit-tap-highlight-color: transparent;
-                  margin: 0 auto 12px;
+                  margin: 0 auto 14px;
                   display: block;
                 }
-                h1 { font-size: 21px; margin: 0 0 8px; font-weight: 700; letter-spacing: -0.02em; color: var(--text); }
-                p { margin: 0 0 22px; color: var(--muted); font-size: 13.5px; word-break: break-word; }
+                h1 {
+                  font-size: 23px; margin: 0 0 8px;
+                  font-weight: 700; letter-spacing: -0.025em;
+                  color: var(--text);
+                }
+                p {
+                  margin: 0 0 26px;
+                  color: var(--muted);
+                  font-size: 14px;
+                  line-height: 1.5;
+                  word-break: break-word;
+                }
                 button {
                   border: none; border-radius: 999px;
-                  padding: 12px 24px;
+                  padding: 13px 28px;
                   background: var(--accent); color: var(--accent-text);
-                  font-weight: 600; font-size: 14px;
+                  font-weight: 600; font-size: 14.5px;
                   cursor: pointer;
+                  transition: transform 120ms ease, opacity 120ms ease;
                 }
+                button:active { transform: scale(0.95); opacity: 0.9; }
               </style>
             </head>
             <body>
-              <div class="card">
+              <div class="wrap">
                 <canvas id="soodoh-blob" class="avatar" aria-label="Offline companion"></canvas>
-                <h1>No internet connection</h1>
-                <p>${if (safeUrl.isNotBlank()) "Could not reach $safeUrl. Check your Wi-Fi or mobile data and try again." else "Check your Wi-Fi or mobile data and try again."}</p>
+                <h1>No connection</h1>
+                <p>${if (safeUrl.isNotBlank()) "Can't reach $safeUrl right now. Check Wi-Fi or mobile data." else "Check your Wi-Fi or mobile data and try again."}</p>
                 <button onclick="$retryJs">Try again</button>
               </div>
               <script>${boxyAvatarScript("offline", dark)}</script>

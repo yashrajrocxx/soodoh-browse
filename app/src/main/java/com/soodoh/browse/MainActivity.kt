@@ -340,6 +340,9 @@ class MainActivity : ComponentActivity() {
         tabPool.onFallbackDragEnd = { _, yVelocityPxPerSec ->
             scrollController.onFallbackDragEnd(yVelocityPxPerSec)
         }
+        tabPool.isBottomBarHidden = {
+            scrollController.hideFraction > 0.25f
+        }
 
         tabPool.onLinkLongPress = { url ->
             browserStore.openLinkPeek(url)
@@ -585,7 +588,7 @@ private fun SoodohBrowserRoot(
     }
     var showFilterListsScreen by remember { mutableStateOf(false) }
     var showExtensionsScreen by remember { mutableStateOf(false) }
-    var activeExtPopup by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var activeExtPopup by remember { mutableStateOf<com.soodoh.browse.engine.ExtensionUiItem?>(null) }
     var showAboutScreen by remember { mutableStateOf(false) }
     androidx.compose.runtime.DisposableEffect(Unit) {
         ExtensionsManager.onOpenExtensionsUi = { showExtensionsScreen = true }
@@ -793,6 +796,9 @@ private fun SoodohBrowserRoot(
                                 },
                                 onReorderEntries = { folderId, fromKey, toKey ->
                                     store.reorderEntriesInFolder(folderId, fromKey, toKey)
+                                },
+                                onMoveEntryToFolder = { fromFolderId, entryKey, toFolderId ->
+                                    store.moveEntryToFolder(fromFolderId, entryKey, toFolderId, switchPage = true)
                                 },
                                 onAddSiteClick = { store.openPanel(OverlayPanel.ADD_PIN) },
                                 onCancelEdit = { store.startEditingPin(null) },
@@ -1104,7 +1110,7 @@ private fun SoodohBrowserRoot(
                                         showMoreSheet = false
                                         val popup = ext.popupUrl
                                         if (popup != null) {
-                                            activeExtPopup = ext.name to popup
+                                            activeExtPopup = ext
                                         } else if (ext.optionsUrl != null) {
                                             store.openNewTab(focusSearch = false, url = ext.optionsUrl, switchToIt = true)
                                         }
@@ -1545,7 +1551,15 @@ private fun SoodohBrowserRoot(
                 if (isOptionsPage) {
                     store.openNewTab(focusSearch = false, url = url, switchToIt = true)
                 } else {
-                    activeExtPopup = title to url
+                    val match = ExtensionsManager.extensions.value.firstOrNull { it.popupUrl == url }
+                    activeExtPopup = match ?: com.soodoh.browse.engine.ExtensionUiItem(
+                        id = url,
+                        name = title,
+                        version = "",
+                        path = "",
+                        enabled = true,
+                        popupUrl = url,
+                    )
                 }
             },
             onDismiss = { showExtensionsScreen = false },
@@ -1553,8 +1567,12 @@ private fun SoodohBrowserRoot(
 
         ExtensionPopupSheet(
             visible = activeExtPopup != null,
-            title = activeExtPopup?.first.orEmpty(),
-            popupUrl = activeExtPopup?.second,
+            title = activeExtPopup?.name.orEmpty(),
+            iconPath = activeExtPopup?.iconPath,
+            popupUrl = activeExtPopup?.popupUrl,
+            optionsUrl = activeExtPopup?.optionsUrl,
+            activePageUrl = if (activeTab.isNewTab) "" else activeTab.url,
+            activePageTitle = if (activeTab.isNewTab) "" else activeTab.title,
             onOpenFullTab = { url ->
                 store.openNewTab(focusSearch = false, url = url, switchToIt = true)
             },

@@ -54,6 +54,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
@@ -118,6 +120,9 @@ fun UrlBottomSheet(
 ) {
     val colors = Soodoh.colors
     val haptics = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val dismissThresholdPx = with(density) { 64.dp.toPx() }
+    val flingDismissVelocityPx = with(density) { 520.dp.toPx() }
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
@@ -244,12 +249,18 @@ fun UrlBottomSheet(
                     .background(colors.bgMenu)
                     .border(SoodohMetrics.Hairline, colors.borderDefault, sheetShape)
                     .pointerInput(Unit) {
+                        val vt = VelocityTracker()
                         detectVerticalDragGestures(
+                            onDragStart = {
+                                vt.resetTracking()
+                            },
                             onDragEnd = {
+                                val vy = vt.calculateVelocity().y
+                                val shouldDismiss = dragOffsetY.value > dismissThresholdPx ||
+                                    (vy > flingDismissVelocityPx && dragOffsetY.value > 12f)
                                 scope.launch {
-                                    if (dragOffsetY.value > 72f) {
+                                    if (shouldDismiss) {
                                         onDismiss()
-                                        dragOffsetY.snapTo(0f)
                                     } else {
                                         dragOffsetY.animateTo(0f, SoodohMotion.snappySpring())
                                     }
@@ -261,6 +272,7 @@ fun UrlBottomSheet(
                             onVerticalDrag = { change, amount ->
                                 if (amount > 0f || dragOffsetY.value > 0f) {
                                     change.consume()
+                                    vt.addPosition(change.uptimeMillis, change.position)
                                     val next = (dragOffsetY.value + amount).coerceAtLeast(0f)
                                     scope.launch { dragOffsetY.snapTo(next) }
                                 }

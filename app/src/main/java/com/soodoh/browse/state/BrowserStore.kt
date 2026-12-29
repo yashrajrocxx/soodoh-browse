@@ -957,6 +957,67 @@ class BrowserStore(
         persist()
     }
 
+    /** Moves either a shortcut (`s_<id>`) or widget (`w_<id>`) to another Speed Dial folder. */
+    fun moveEntryToFolder(
+        fromFolderId: String,
+        entryKey: String,
+        toFolderId: String,
+        switchPage: Boolean = true,
+    ) {
+        if (fromFolderId == toFolderId) return
+        _state.update { state ->
+            val fromFolder = state.speedDialFolders.firstOrNull { it.id == fromFolderId } ?: return@update state
+            val toIdx = state.speedDialFolders.indexOfFirst { it.id == toFolderId }
+            if (toIdx == -1) return@update state
+
+            val siteToMove = if (entryKey.startsWith("s_")) {
+                fromFolder.sites.firstOrNull { "s_${it.id}" == entryKey }
+            } else {
+                null
+            }
+            val widgetToMove = if (entryKey.startsWith("w_")) {
+                fromFolder.widgets.firstOrNull { "w_${it.id}" == entryKey }
+            } else {
+                null
+            }
+            if (siteToMove == null && widgetToMove == null) return@update state
+
+            val updatedFolders = state.speedDialFolders.map { f ->
+                when (f.id) {
+                    fromFolderId -> {
+                        val remainingOrder = f.orderedEntries()
+                            .map { it.stableKey }
+                            .filterNot { it == entryKey }
+                        f.copy(
+                            sites = if (siteToMove != null) f.sites.filterNot { it.id == siteToMove.id } else f.sites,
+                            widgets = if (widgetToMove != null) f.widgets.filterNot { it.id == widgetToMove.id } else f.widgets,
+                            itemOrder = remainingOrder,
+                        )
+                    }
+                    toFolderId -> {
+                        val nextOrder = f.orderedEntries().map { it.stableKey }.toMutableList().apply {
+                            removeAll { it == entryKey }
+                            add(entryKey)
+                        }
+                        f.copy(
+                            sites = if (siteToMove != null) f.sites + siteToMove else f.sites,
+                            widgets = if (widgetToMove != null) f.widgets + widgetToMove else f.widgets,
+                            itemOrder = nextOrder,
+                        )
+                    }
+                    else -> f
+                }
+            }
+            val homeSites = updatedFolders.firstOrNull { it.id == "folder_home" }?.sites ?: state.pins
+            state.copy(
+                speedDialFolders = updatedFolders,
+                pins = homeSites,
+                activeFolderIndex = if (switchPage) toIdx else state.activeFolderIndex,
+            )
+        }
+        persist()
+    }
+
     fun openEditPin(pinId: String) {
         _state.update { it.copy(editingPinId = pinId, activePanel = OverlayPanel.EDIT_PIN) }
     }

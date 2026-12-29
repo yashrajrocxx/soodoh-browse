@@ -1,10 +1,5 @@
 package com.soodoh.browse.ui.components
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -53,7 +48,6 @@ import com.soodoh.browse.ui.components.soodoh.TactileButtonVariant
 import com.soodoh.browse.ui.components.soodoh.TactileIconButton
 import com.soodoh.browse.ui.components.soodoh.TactileLabelButton
 import com.soodoh.browse.ui.icons.PixelIcons
-import com.soodoh.browse.ui.motion.SoodohMotion
 import com.soodoh.browse.ui.theme.Soodoh
 import com.soodoh.browse.ui.theme.SoodohMetrics
 import com.soodoh.browse.ui.theme.SoodohRadii
@@ -81,14 +75,6 @@ data class PendingSslErrorUi(
 data class PendingContextMenuUi(
     val tabId: String,
     val menu: CefriumContextMenu,
-)
-
-data class DownloadBannerUi(
-    val id: Int,
-    val fileName: String,
-    val statusText: String,
-    val isComplete: Boolean = false,
-    val isError: Boolean = false,
 )
 
 @Composable
@@ -312,74 +298,6 @@ fun ContextMenuSheet(
                     onDismiss()
                 },
             )
-        }
-    }
-}
-
-@Composable
-fun DownloadStatusBanner(
-    banner: DownloadBannerUi?,
-    onOpenDownloads: () -> Unit,
-    onDismiss: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = Soodoh.colors
-    AnimatedVisibility(
-        visible = banner != null,
-        enter = fadeIn(SoodohMotion.snappySpring()) + slideInVertically(SoodohMotion.smoothSpring()) { it / 2 },
-        exit = fadeOut(SoodohMotion.snappySpring()) + slideOutVertically(SoodohMotion.snappySpring()) { it / 2 },
-        modifier = modifier,
-    ) {
-        banner?.let { b ->
-            val shape = remember { RoundedCornerShape(SoodohRadii.Card) }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 520.dp)
-                    .padding(horizontal = 12.dp)
-                    .shadow(10.dp, shape, ambientColor = colors.shadowAmbient, spotColor = colors.shadowSpot)
-                    .clip(shape)
-                    .background(colors.bgMenu)
-                    .border(
-                        SoodohMetrics.Hairline,
-                        if (b.isError) colors.danger.copy(alpha = 0.5f) else colors.borderDefault,
-                        shape,
-                    )
-                    .clickable(onClick = onOpenDownloads)
-                    .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                SoodohIcon(
-                    imageVector = if (b.isComplete) PixelIcons.Check else PixelIcons.Download,
-                    contentDescription = null,
-                    tint = if (b.isError) colors.danger else colors.textDefault,
-                    modifier = Modifier.size(16.dp),
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    BasicText(
-                        text = b.fileName,
-                        style = SoodohType.Label.copy(color = colors.textDefault, fontWeight = FontWeight.Medium),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    BasicText(
-                        text = b.statusText,
-                        style = SoodohType.Caption.copy(
-                            color = if (b.isError) colors.danger else colors.textMuted,
-                        ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                TactileIconButton(
-                    icon = PixelIcons.Close,
-                    contentDescription = "Dismiss",
-                    onClick = onDismiss,
-                    iconSize = 14.dp,
-                    visualSize = 30.dp,
-                )
-            }
         }
     }
 }

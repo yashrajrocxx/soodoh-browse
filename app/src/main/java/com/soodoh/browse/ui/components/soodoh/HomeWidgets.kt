@@ -2,10 +2,14 @@ package com.soodoh.browse.ui.components.soodoh
 
 import android.text.format.DateFormat
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
@@ -120,7 +124,7 @@ fun HomeWidgetCard(
             colors.bgCard
         }
     }
-    val borderColor = remember(
+    val targetBorderColor = remember(
         isDragging,
         menuExpanded,
         resizing,
@@ -137,13 +141,27 @@ fun HomeWidgetCard(
             else -> colors.borderDefault
         }
     }
+    val borderColor by animateColorAsState(
+        targetValue = targetBorderColor,
+        animationSpec = SoodohMotion.snappySpring(),
+        label = "widget_border",
+    )
+    val elev by animateDpAsState(
+        targetValue = when {
+            isDragging -> 16.dp
+            resizing -> 8.dp
+            else -> 2.dp
+        },
+        animationSpec = SoodohMotion.snappySpring(),
+        label = "widget_elev",
+    )
 
     Box(modifier = modifier.fillMaxSize()) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .shadow(
-                    elevation = if (isDragging) 14.dp else 2.dp,
+                    elevation = elev,
                     shape = cardShape,
                     ambientColor = colors.shadowAmbient,
                     spotColor = colors.shadowSpot,
@@ -167,9 +185,22 @@ fun HomeWidgetCard(
                     },
                 ),
         ) {
-            when (widget.type) {
-                HomeWidgetType.AD_BLOCK_STATS -> AdBlockStatsWidgetContent(size = widget.size)
-                HomeWidgetType.CLOCK -> DigitalClockWidgetContent(size = widget.size)
+            AnimatedContent(
+                targetState = widget.size,
+                transitionSpec = {
+                    (fadeIn(tween(170, easing = SoodohMotion.SheetEasing)) +
+                        scaleIn(SoodohMotion.snappySpring(), initialScale = 0.96f))
+                        .togetherWith(
+                            fadeOut(tween(110, easing = SoodohMotion.SheetEasing)) +
+                                scaleOut(tween(110), targetScale = 0.98f),
+                        )
+                },
+                label = "widget_size_morph",
+            ) { liveSize ->
+                when (widget.type) {
+                    HomeWidgetType.AD_BLOCK_STATS -> AdBlockStatsWidgetContent(size = liveSize)
+                    HomeWidgetType.CLOCK -> DigitalClockWidgetContent(size = liveSize)
+                }
             }
         }
 

@@ -1,13 +1,23 @@
-# Cefrium (Chromium) JNI & SDK keep rules
+# Cefrium (Chromium) JNI & SDK keep rules.
+# Cefrium AAR ships its own consumer proguard.txt for @UsedByReflection, @DoNotInline,
+# Parcelables, and com.cefrium.**; keep only the exact org.chromium.** classes we call directly
+# so R8 can shrink unused Chromium Java code and avoid warnings on dead classes.
 -keep class com.cefrium.** { *; }
--keep class org.chromium.** { *; }
+-keep class org.chromium.base.CommandLine { *; }
+-keep class org.chromium.cc.mojom.RootScrollOffsetUpdateFrequency { *; }
+-keep class org.chromium.content_public.browser.GestureListenerManager { *; }
+-keep class org.chromium.content_public.browser.GestureStateListener { *; }
+-keep class org.chromium.content_public.browser.RenderCoordinates { *; }
+-keep class org.chromium.content_public.browser.WebContents { *; }
+-keep class org.chromium.ui.OverscrollAction { *; }
+-keep class org.chromium.ui.OverscrollRefreshHandler { *; }
 -dontwarn com.cefrium.**
 -dontwarn org.chromium.**
 
 # Keep native adblock-rust JNI bridge exact class and native method names
 -keep class com.soodoh.browse.engine.RustAdBlockNative { *; }
 
-# Keep Soodoh engine public API surface readable
+# Keep Soodoh engine public API surface readable while letting R8 optimize internals
 -keep,allowshrinking,allowoptimization class com.soodoh.browse.engine.** { *; }
 
 # Strip debug & verbose logging in release builds

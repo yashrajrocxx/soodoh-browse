@@ -69,13 +69,13 @@ object PixelIcons {
 
     val Search: ImageVector by lazy {
         px("px_search") {
-            rect(6f, 4f, 8f, 2f)
-            rect(4f, 6f, 2f, 8f)
-            rect(14f, 6f, 2f, 8f)
-            rect(6f, 14f, 8f, 2f)
-            rect(14f, 14f, 2f, 2f)
-            rect(16f, 16f, 2f, 2f)
-            rect(18f, 18f, 2f, 2f)
+            rect(6f, 3f, 8.5f, 2.6f)
+            rect(3f, 5.6f, 2.6f, 8.5f)
+            rect(14.5f, 5.6f, 2.6f, 8.5f)
+            rect(6f, 14.1f, 8.5f, 2.6f)
+            rect(14.1f, 14.1f, 2.8f, 2.8f)
+            rect(16.2f, 16.2f, 2.8f, 2.8f)
+            rect(18.2f, 18.2f, 2.8f, 2.8f)
         }
     }
 
@@ -106,9 +106,9 @@ object PixelIcons {
 
     val MoreVertical: ImageVector by lazy {
         px("px_more_vertical") {
-            rect(11f, 4f, 2f, 2f)
-            rect(11f, 11f, 2f, 2f)
-            rect(11f, 18f, 2f, 2f)
+            rect(10.3f, 3.3f, 3.4f, 3.4f)
+            rect(10.3f, 10.3f, 3.4f, 3.4f)
+            rect(10.3f, 17.3f, 3.4f, 3.4f)
         }
     }
 
@@ -341,17 +341,17 @@ object PixelIcons {
 
     val Home: ImageVector by lazy {
         px("px_home") {
-            rect(11f, 3f, 2f, 2f)
-            rect(9f, 5f, 2f, 2f)
-            rect(13f, 5f, 2f, 2f)
-            rect(7f, 7f, 2f, 2f)
-            rect(15f, 7f, 2f, 2f)
-            rect(5f, 9f, 2f, 2f)
-            rect(17f, 9f, 2f, 2f)
-            rect(5f, 11f, 2f, 9f)
-            rect(17f, 11f, 2f, 9f)
-            rect(5f, 19f, 14f, 2f)
-            rect(10f, 14f, 4f, 5f)
+            rect(10.5f, 2.5f, 3f, 2.6f)
+            rect(8f, 4.8f, 2.6f, 2.6f)
+            rect(13.4f, 4.8f, 2.6f, 2.6f)
+            rect(5.8f, 7.1f, 2.6f, 2.6f)
+            rect(15.6f, 7.1f, 2.6f, 2.6f)
+            rect(3.8f, 9.4f, 2.6f, 2.6f)
+            rect(17.6f, 9.4f, 2.6f, 2.6f)
+            rect(3.8f, 11.4f, 2.6f, 9.6f)
+            rect(17.6f, 11.4f, 2.6f, 9.6f)
+            rect(3.8f, 18.8f, 16.4f, 2.6f)
+            rect(9.6f, 13.5f, 4.8f, 5.6f)
         }
     }
 

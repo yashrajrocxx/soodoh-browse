@@ -3,6 +3,7 @@ package com.soodoh.browse.ui.components.soodoh
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.animateIntOffsetAsState
 import androidx.compose.animation.core.spring
@@ -11,6 +12,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +34,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.zIndex
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -190,6 +200,7 @@ fun SpeedDialHomepage(
     onRemoveWidget: (folderId: String, widgetId: String) -> Unit = { _, _ -> },
     onResizeWidget: (folderId: String, widgetId: String, newSize: HomeWidgetSize) -> Unit = { _, _, _ -> },
     onReorderEntries: (folderId: String, fromKey: String, toKey: String) -> Unit = { _, _, _ -> },
+    onMoveEntryToFolder: (fromFolderId: String, entryKey: String, toFolderId: String) -> Unit = { _, _, _ -> },
     onAddSiteClick: () -> Unit,
     onCancelEdit: () -> Unit,
     homepageWallpaper: HomepageWallpaper = HomepageWallpaper.NONE,
@@ -208,10 +219,17 @@ fun SpeedDialHomepage(
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { safeFolders.size })
     var openMenuEntryKey by remember { mutableStateOf<String?>(null) }
     var resizingWidgetId by remember { mutableStateOf<String?>(null) }
+    var isAnyDragging by remember { mutableStateOf(false) }
+    var edgeHoverSide by remember { mutableStateOf<Int>(0) } // -1 left, +1 right, 0 none
+    var edgeHoverLabel by remember { mutableStateOf("") }
     var menuOpenedAtMs by remember { mutableLongStateOf(0L) }
     var menuFingerStillDown by remember { mutableStateOf(false) }
     var menuReleasedAtMs by remember { mutableLongStateOf(0L) }
     var suppressClicksUntilMs by remember { mutableLongStateOf(0L) }
+    val latestFolders by rememberUpdatedState(safeFolders)
+    val latestPagerPage by rememberUpdatedState(pagerState.currentPage)
+    val latestOnMoveEntry by rememberUpdatedState(onMoveEntryToFolder)
+    val latestOnReorder by rememberUpdatedState(onReorderEntries)
 
     LaunchedEffect(safeFolders) {
         val allDomains = safeFolders.flatMap { f -> f.sites.map { it.domain } }
@@ -290,14 +308,17 @@ fun SpeedDialHomepage(
 
         HorizontalPager(
             state = pagerState,
-            userScrollEnabled = resizingWidgetId == null,
-            beyondViewportPageCount = 0,
+            userScrollEnabled = resizingWidgetId == null && !isAnyDragging,
+            // Keep adjacent page alive during drag so cross-page drags continue seamlessly without cancelling.
+            beyondViewportPageCount = if (isAnyDragging) 1 else 0,
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 540.dp)
                 .testTag("speed_dial_pager"),
         ) { pageIdx ->
             val folder = safeFolders[pageIdx]
+            val prevFolder = safeFolders.getOrNull(pageIdx - 1)
+            val nextFolder = safeFolders.getOrNull(pageIdx + 1)
             val entries = remember(folder.id, folder.sites, folder.widgets, folder.itemOrder) {
                 folder.orderedEntries()
             }
@@ -305,11 +326,14 @@ fun SpeedDialHomepage(
                 CompactListHomepage(
                     folder = folder,
                     entries = entries,
+                    allFolders = latestFolders,
+                    currentFolderIndex = latestPagerPage,
                     hasWallpaper = hasWallpaper,
                     isDarkTheme = isDarkTheme,
                     openMenuEntryKey = openMenuEntryKey,
                     resizingWidgetId = resizingWidgetId,
                     menuOpenedAtMs = menuOpenedAtMs,
+                    isAnyDragging = isAnyDragging,
                     onOpenMenu = { key ->
                         menuOpenedAtMs = SystemClock.elapsedRealtime()
                         openMenuEntryKey = key
@@ -318,6 +342,28 @@ fun SpeedDialHomepage(
                         if (SystemClock.elapsedRealtime() - menuOpenedAtMs > 400L) {
                             openMenuEntryKey = null
                         }
+                    },
+                    onForceDismissMenu = {
+                        openMenuEntryKey = null
+                        menuFingerStillDown = false
+                        suppressClicksUntilMs = SystemClock.elapsedRealtime() + 400L
+                    },
+                    onDraggingChanged = { dragging ->
+                        isAnyDragging = dragging
+                        if (!dragging) {
+                            edgeHoverSide = 0
+                            edgeHoverLabel = ""
+                        }
+                    },
+                    onEdgeHover = { side, label ->
+                        edgeHoverSide = side
+                        edgeHoverLabel = label
+                    },
+                    onReorderEntries = { liveFolderId, fromKey, toKey ->
+                        latestOnReorder(liveFolderId, fromKey, toKey)
+                    },
+                    onMoveEntryToFolder = { fromFolderId, entryKey, targetFolderId ->
+                        latestOnMoveEntry(fromFolderId, entryKey, targetFolderId)
                     },
                     onStartResize = { wid -> resizingWidgetId = wid },
                     onExitResize = { resizingWidgetId = null },
@@ -329,7 +375,7 @@ fun SpeedDialHomepage(
                     },
                     onSiteClick = { site ->
                         if (resizingWidgetId != null) resizingWidgetId = null
-                        else if (openMenuEntryKey == null) onSiteClick(site)
+                        else if (openMenuEntryKey == null && !isAnyDragging) onSiteClick(site)
                     },
                     onOpenInNewTab = { openMenuEntryKey = null; onOpenInNewTab(it) },
                     onOpenInBackground = { openMenuEntryKey = null; onOpenInBackground(it) },
@@ -342,7 +388,8 @@ fun SpeedDialHomepage(
                 val scrollState = rememberScrollState()
                 val scope = rememberCoroutineScope()
                 val density = LocalDensity.current
-                val holdToDragSlopPx = with(density) { 28.dp.toPx() }
+                val holdToDragSlopPx = with(density) { 24.dp.toPx() }
+                val edgeZonePx = with(density) { 34.dp.toPx() }
                 val padXPx = with(density) { GRID_PAD_X.toPx() }
                 val padTopPx = with(density) { GRID_PAD_TOP.toPx() }
                 val rowGapPx = with(density) { GRID_ROW_GAP.toPx() }
@@ -418,7 +465,10 @@ fun SpeedDialHomepage(
                                     var holdTriggered = false
                                     var movedBeforeHold = false
                                     var draggingLocal = false
-                                    var lastSwappedKey: String? = null
+                                    var edgeTimerJob: Job? = null
+                                    var activeEdgeSide = 0
+                                    var liveOwnerFolderId = folder.id
+                                    val swapCooldowns = HashMap<String, Long>()
 
                                     val holdJob: Job = scope.launch {
                                         delay(SoodohMotion.HOLD_GESTURE_DELAY_MS)
@@ -437,13 +487,14 @@ fun SpeedDialHomepage(
 
                                     try {
                                         while (true) {
-                                            val event = awaitPointerEvent()
+                                            val event = awaitPointerEvent(PointerEventPass.Main)
                                             val change = event.changes.firstOrNull { it.id == down.id }
                                                 ?: event.changes.firstOrNull()
                                                 ?: break
 
                                             if (!change.pressed) {
                                                 holdJob.cancel()
+                                                edgeTimerJob?.cancel()
                                                 if (holdTriggered && !draggingLocal) {
                                                     menuFingerStillDown = false
                                                     menuReleasedAtMs = SystemClock.elapsedRealtime()
@@ -462,12 +513,17 @@ fun SpeedDialHomepage(
                                                     break
                                                 }
                                             } else if (!draggingLocal) {
-                                                // Deliberate slide (> 28.dp) switches from dropdown into smooth drag-reorder.
+                                                // Swallow post-hold drift so verticalScroll never shifts before drag starts.
+                                                if (abs(totalDx) > touchSlop || abs(totalDy) > touchSlop) {
+                                                    change.consume()
+                                                }
+                                                // Deliberate slide (> 24.dp) immediately closes dropdown and enters smooth drag-reorder.
                                                 if (abs(totalDx) > holdToDragSlopPx || abs(totalDy) > holdToDragSlopPx) {
                                                     menuFingerStillDown = false
                                                     openMenuEntryKey = null
                                                     resizingWidgetId = null
                                                     draggingLocal = true
+                                                    isAnyDragging = true
                                                     draggingKey = keyStr
                                                     dragAnchorX = itemLeftPx(hit.col)
                                                     dragAnchorY = itemTopPx(hit.row)
@@ -484,45 +540,85 @@ fun SpeedDialHomepage(
                                                 dragFingerOffsetX += delta.x
                                                 dragFingerOffsetY += delta.y
 
-                                                val draggedCell = currentLayout.items.firstOrNull { it.entry.stableKey == keyStr }
-                                                    ?: continue
-                                                val centerX = dragAnchorX + dragFingerOffsetX + itemWidthPx(draggedCell.colSpan) / 2f
-                                                val centerY = dragAnchorY + dragFingerOffsetY + itemHeightPx(draggedCell.rowSpan) / 2f
-
-                                                val draggedCenterX = itemLeftPx(draggedCell.col) + itemWidthPx(draggedCell.colSpan) / 2f
-                                                val draggedCenterY = itemTopPx(draggedCell.row) + itemHeightPx(draggedCell.rowSpan) / 2f
-                                                val dxSelf = centerX - draggedCenterX
-                                                val dySelf = centerY - draggedCenterY
-                                                val selfDistSq = dxSelf * dxSelf + dySelf * dySelf
-
-                                                val target = currentLayout.items
-                                                    .filter { it.entry.stableKey != keyStr && it.entry.stableKey != lastSwappedKey }
-                                                    .mapNotNull { candidate ->
-                                                        val cx = itemLeftPx(candidate.col) + itemWidthPx(candidate.colSpan) / 2f
-                                                        val cy = itemTopPx(candidate.row) + itemHeightPx(candidate.rowSpan) / 2f
-                                                        val dx = centerX - cx
-                                                        val dy = centerY - cy
-                                                        val distSq = dx * dx + dy * dy
-                                                        val halfW = itemWidthPx(candidate.colSpan) * 0.56f
-                                                        val halfH = itemHeightPx(candidate.rowSpan) * 0.56f
-                                                        if (abs(dx) <= halfW && abs(dy) <= halfH && distSq < selfDistSq * 0.88f) {
-                                                            candidate to distSq
-                                                        } else {
-                                                            null
+                                                // Cross-page edge detection: flips folder while keeping drag alive so user drops precisely.
+                                                val curFolders = latestFolders
+                                                val curIdx = curFolders.indexOfFirst { it.id == liveOwnerFolderId }.coerceAtLeast(0)
+                                                val livePrev = curFolders.getOrNull(curIdx - 1)
+                                                val liveNext = curFolders.getOrNull(curIdx + 1)
+                                                val fingerX = change.position.x
+                                                val desiredEdge = when {
+                                                    fingerX <= edgeZonePx && livePrev != null -> -1
+                                                    fingerX >= totalWidthPx - edgeZonePx && liveNext != null -> 1
+                                                    else -> 0
+                                                }
+                                                if (desiredEdge != activeEdgeSide) {
+                                                    edgeTimerJob?.cancel()
+                                                    activeEdgeSide = desiredEdge
+                                                    edgeHoverSide = desiredEdge
+                                                    edgeHoverLabel = when (desiredEdge) {
+                                                        -1 -> livePrev?.name.orEmpty()
+                                                        1 -> liveNext?.name.orEmpty()
+                                                        else -> ""
+                                                    }
+                                                    if (desiredEdge != 0) {
+                                                        val targetFolder = if (desiredEdge < 0) livePrev else liveNext
+                                                        if (targetFolder != null) {
+                                                            edgeTimerJob = scope.launch {
+                                                                delay(420L)
+                                                                val fromId = liveOwnerFolderId
+                                                                liveOwnerFolderId = targetFolder.id
+                                                                activeEdgeSide = 0
+                                                                edgeHoverSide = 0
+                                                                edgeHoverLabel = ""
+                                                                swapCooldowns.clear()
+                                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                latestOnMoveEntry(fromId, keyStr, targetFolder.id)
+                                                            }
                                                         }
                                                     }
-                                                    .minByOrNull { it.second }
-                                                    ?.first
+                                                }
 
-                                                if (target != null) {
-                                                    lastSwappedKey = target.entry.stableKey
-                                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    onReorderEntries(folder.id, keyStr, target.entry.stableKey)
+                                                // Reorder live inside whichever folder currently owns the dragged item.
+                                                if (liveOwnerFolderId == folder.id) {
+                                                    val draggedCell = currentLayout.items.firstOrNull { it.entry.stableKey == keyStr }
+                                                        ?: continue
+                                                    val centerX = dragAnchorX + dragFingerOffsetX + itemWidthPx(draggedCell.colSpan) / 2f
+                                                    val centerY = dragAnchorY + dragFingerOffsetY + itemHeightPx(draggedCell.rowSpan) / 2f
+
+                                                    val nowMs = SystemClock.elapsedRealtime()
+                                                    val target = currentLayout.items
+                                                        .filter { it.entry.stableKey != keyStr }
+                                                        .filter { candidate ->
+                                                            val cd = swapCooldowns[candidate.entry.stableKey] ?: 0L
+                                                            nowMs - cd > 170L
+                                                        }
+                                                        .mapNotNull { candidate ->
+                                                            val cx = itemLeftPx(candidate.col) + itemWidthPx(candidate.colSpan) / 2f
+                                                            val cy = itemTopPx(candidate.row) + itemHeightPx(candidate.rowSpan) / 2f
+                                                            val dx = centerX - cx
+                                                            val dy = centerY - cy
+                                                            val halfW = itemWidthPx(candidate.colSpan) * 0.58f
+                                                            val halfH = itemHeightPx(candidate.rowSpan) * 0.58f
+                                                            if (abs(dx) <= halfW && abs(dy) <= halfH) {
+                                                                candidate to (dx * dx + dy * dy)
+                                                            } else {
+                                                                null
+                                                            }
+                                                        }
+                                                        .minByOrNull { it.second }
+                                                        ?.first
+
+                                                    if (target != null) {
+                                                        swapCooldowns[target.entry.stableKey] = nowMs
+                                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        latestOnReorder(folder.id, keyStr, target.entry.stableKey)
+                                                    }
                                                 }
                                             }
                                         }
                                     } finally {
                                         holdJob.cancel()
+                                        edgeTimerJob?.cancel()
                                         if (menuFingerStillDown) {
                                             menuFingerStillDown = false
                                             menuReleasedAtMs = SystemClock.elapsedRealtime()
@@ -531,6 +627,9 @@ fun SpeedDialHomepage(
                                             draggingKey = null
                                             dragFingerOffsetX = 0f
                                             dragFingerOffsetY = 0f
+                                            isAnyDragging = false
+                                            edgeHoverSide = 0
+                                            edgeHoverLabel = ""
                                         }
                                     }
                                 }
@@ -565,8 +664,16 @@ fun SpeedDialHomepage(
                                     animationSpec = SoodohMotion.snappySpring(),
                                     label = "grid_scale_$itemKey",
                                 )
-                                val widthDp = with(density) { itemWidthPx(cell.colSpan).toDp() }
-                                val heightDp = with(density) { itemHeightPx(cell.rowSpan).toDp() }
+                                val widthDp by animateDpAsState(
+                                    targetValue = with(density) { itemWidthPx(cell.colSpan).toDp() },
+                                    animationSpec = spring(dampingRatio = 0.84f, stiffness = 360f),
+                                    label = "grid_w_$itemKey",
+                                )
+                                val heightDp by animateDpAsState(
+                                    targetValue = with(density) { itemHeightPx(cell.rowSpan).toDp() },
+                                    animationSpec = spring(dampingRatio = 0.84f, stiffness = 360f),
+                                    label = "grid_h_$itemKey",
+                                )
 
                                 Box(
                                     modifier = Modifier
@@ -653,6 +760,53 @@ fun SpeedDialHomepage(
                 }
             }
         }
+        // Edge folder drop target indicator pills shown while dragging to the left/right screen edge
+        val edgeColors = Soodoh.colors
+        AnimatedVisibility(
+            visible = edgeHoverSide != 0 && edgeHoverLabel.isNotBlank(),
+            enter = fadeIn(tween(140)) + scaleIn(tween(160), initialScale = 0.9f, transformOrigin = TransformOrigin.Center),
+            exit = fadeOut(tween(110)) + scaleOut(tween(120), targetScale = 0.92f, transformOrigin = TransformOrigin.Center),
+            modifier = Modifier
+                .align(if (edgeHoverSide < 0) Alignment.CenterStart else Alignment.CenterEnd)
+                .padding(horizontal = 10.dp)
+                .zIndex(20f),
+        ) {
+            Row(
+                modifier = Modifier
+                    .shadow(12.dp, RoundedCornerShape(14.dp), ambientColor = edgeColors.shadowAmbient, spotColor = edgeColors.shadowSpot)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(edgeColors.brand500)
+                    .border(SoodohMetrics.Hairline, Color.White.copy(alpha = 0.25f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                if (edgeHoverSide < 0) {
+                    SoodohIcon(
+                        imageVector = PixelIcons.ChevronLeft,
+                        contentDescription = null,
+                        tint = edgeColors.onBrand,
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
+                BasicText(
+                    text = edgeHoverLabel,
+                    style = SoodohType.Caption.copy(
+                        color = edgeColors.onBrand,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    maxLines = 1,
+                )
+                if (edgeHoverSide > 0) {
+                    SoodohIcon(
+                        imageVector = PixelIcons.ChevronRight,
+                        contentDescription = null,
+                        tint = edgeColors.onBrand,
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -660,13 +814,21 @@ fun SpeedDialHomepage(
 private fun CompactListHomepage(
     folder: SpeedDialFolder,
     entries: List<HomeGridEntry>,
+    allFolders: List<SpeedDialFolder>,
+    currentFolderIndex: Int,
     hasWallpaper: Boolean,
     isDarkTheme: Boolean,
     openMenuEntryKey: String?,
     resizingWidgetId: String?,
     menuOpenedAtMs: Long,
+    isAnyDragging: Boolean,
     onOpenMenu: (String) -> Unit,
     onDismissMenu: () -> Unit,
+    onForceDismissMenu: () -> Unit,
+    onDraggingChanged: (Boolean) -> Unit,
+    onEdgeHover: (Int, String) -> Unit,
+    onReorderEntries: (folderId: String, fromKey: String, toKey: String) -> Unit,
+    onMoveEntryToFolder: (fromFolderId: String, entryKey: String, targetFolderId: String) -> Unit,
     onStartResize: (String) -> Unit,
     onExitResize: () -> Unit,
     onResizeWidget: (String, HomeWidgetSize) -> Unit,
@@ -681,137 +843,411 @@ private fun CompactListHomepage(
     val colors = Soodoh.colors
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-    val widgets = remember(entries) { entries.filterIsInstance<HomeGridEntry.Widget>() }
-    val sites = remember(entries) { entries.filterIsInstance<HomeGridEntry.Site>() }
+    val density = LocalDensity.current
     val rowShape = remember { RoundedCornerShape(14.dp) }
+    val scrollState = rememberScrollState()
+    val padXPx = with(density) { 24.dp.toPx() }
+    val padTopPx = with(density) { 20.dp.toPx() }
+    val gapPx = with(density) { 10.dp.toPx() }
+    val holdToDragSlopPx = with(density) { 22.dp.toPx() }
+    val edgeZonePx = with(density) { 34.dp.toPx() }
 
-    Column(
+    var draggingKey by remember(folder.id) { mutableStateOf<String?>(null) }
+    var dragAnchorX by remember(folder.id) { mutableFloatStateOf(0f) }
+    var dragAnchorY by remember(folder.id) { mutableFloatStateOf(0f) }
+    var dragOffsetX by remember(folder.id) { mutableFloatStateOf(0f) }
+    var dragOffsetY by remember(folder.id) { mutableFloatStateOf(0f) }
+
+    val latestEntries by rememberUpdatedState(entries)
+    val latestFolders by rememberUpdatedState(allFolders)
+    val latestOpenMenuKey by rememberUpdatedState(openMenuEntryKey)
+    val latestResizingId by rememberUpdatedState(resizingWidgetId)
+
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp, vertical = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .verticalScroll(scrollState, enabled = draggingKey == null && !isAnyDragging),
     ) {
-        widgets.forEach { w ->
-            val h = if (w.widget.size == HomeWidgetSize.COMPACT) 82.dp else 148.dp
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(h)
-                    .pointerInput(w.stableKey) {
-                        awaitEachGesture {
-                            awaitFirstDown(requireUnconsumed = false)
-                            var held = false
-                            val holdJob = scope.launch {
-                                delay(SoodohMotion.HOLD_GESTURE_DELAY_MS)
-                                held = true
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onStartResize(w.widget.id)
-                                onOpenMenu(w.stableKey)
-                            }
-                            try {
-                                while (true) {
-                                    val event = awaitPointerEvent()
-                                    if (event.changes.none { it.pressed } || held) break
-                                }
-                            } finally {
-                                holdJob.cancel()
-                            }
-                        }
-                    },
-            ) {
-                HomeWidgetCard(
-                    widget = w.widget,
-                    hasWallpaper = hasWallpaper,
-                    isDragging = false,
-                    menuExpanded = openMenuEntryKey == w.stableKey,
-                    resizing = resizingWidgetId == w.widget.id,
-                    onDismissMenu = {
-                        if (SystemClock.elapsedRealtime() - menuOpenedAtMs > 400L) onDismissMenu()
-                    },
-                    onResizeCommit = { sz -> onResizeWidget(w.widget.id, sz) },
-                    onExitResize = onExitResize,
-                    onDelete = { onDeleteWidget(w.widget.id) },
-                )
+        val totalWidthPx = with(density) { maxWidth.toPx() }
+        val usableWidthPx = (totalWidthPx - padXPx * 2f).coerceAtLeast(100f)
+        val halfWidthPx = ((usableWidthPx - gapPx) / 2f).coerceAtLeast(80f)
+        val compactHeightPx = with(density) { 84.dp.toPx() }
+        // Exact mathematical match: 2x2 height == two stacked 1x2 widgets + gapPx (perfect top/bottom alignment).
+        val squareHeightPx = compactHeightPx * 2f + gapPx
+        val wideHeightPx = with(density) { 144.dp.toPx() }
+        val siteRowHeightPx = with(density) { 54.dp.toPx() }
+
+        // Real 2-column 2D occupancy packer so two 1x2 widgets stack cleanly beside a 2x2 widget
+        // with pixel-identical outer left/right/top/bottom alignment across every page.
+        data class ListRect(val entry: HomeGridEntry, val left: Float, val top: Float, val width: Float, val height: Float)
+        val rects = remember(entries, usableWidthPx, halfWidthPx, padXPx, padTopPx, gapPx, compactHeightPx, squareHeightPx, wideHeightPx, siteRowHeightPx) {
+            val out = ArrayList<ListRect>(entries.size)
+            val widgets = entries.filterIsInstance<HomeGridEntry.Widget>()
+            val sites = entries.filterIsInstance<HomeGridEntry.Site>()
+
+            val occupied = ArrayList<BooleanArray>()
+            fun ensureRow(r: Int) {
+                while (occupied.size <= r) occupied.add(BooleanArray(2))
             }
+            fun fits(c: Int, r: Int, w: Int, h: Int): Boolean {
+                if (c + w > 2) return false
+                for (dr in 0 until h) {
+                    ensureRow(r + dr)
+                    for (dc in 0 until w) {
+                        if (occupied[r + dr][c + dc]) return false
+                    }
+                }
+                return true
+            }
+            fun mark(c: Int, r: Int, w: Int, h: Int) {
+                for (dr in 0 until h) {
+                    for (dc in 0 until w) occupied[r + dr][c + dc] = true
+                }
+            }
+
+            var widgetRows = 0
+            for (w in widgets) {
+                val spanC = if (w.widget.size == HomeWidgetSize.WIDE) 2 else 1
+                val spanR = if (w.widget.size == HomeWidgetSize.COMPACT) 1 else 2
+                val pxW = if (spanC == 2) usableWidthPx else halfWidthPx
+                val pxH = when (w.widget.size) {
+                    HomeWidgetSize.COMPACT -> compactHeightPx
+                    HomeWidgetSize.SQUARE -> squareHeightPx
+                    HomeWidgetSize.WIDE -> wideHeightPx
+                }
+                var r = 0
+                var placed = false
+                while (!placed) {
+                    for (c in 0..(2 - spanC)) {
+                        if (fits(c, r, spanC, spanR)) {
+                            mark(c, r, spanC, spanR)
+                            val x = if (c == 0) padXPx else padXPx + halfWidthPx + gapPx
+                            val y = padTopPx + r * (compactHeightPx + gapPx)
+                            out.add(ListRect(w, x, y, pxW, pxH))
+                            widgetRows = max(widgetRows, r + spanR)
+                            placed = true
+                            break
+                        }
+                    }
+                    if (!placed) r++
+                }
+            }
+
+            var y = if (widgetRows > 0) {
+                // Use the actual maximum widget bottom so a 144.dp WIDE widget leaves crisp, uniform spacing.
+                (out.maxOfOrNull { it.top + it.height } ?: padTopPx) + gapPx
+            } else {
+                padTopPx
+            }
+            for (s in sites) {
+                out.add(ListRect(s, padXPx, y, usableWidthPx, siteRowHeightPx))
+                y += siteRowHeightPx + gapPx
+            }
+            out
+        }
+        val latestRects by rememberUpdatedState(rects)
+        val totalContentHeightDp = with(density) {
+            val maxBottom = rects.maxOfOrNull { it.top + it.height } ?: padTopPx
+            (maxBottom + 104.dp.toPx()).toDp()
         }
 
-        sites.forEach { s ->
-            val site = s.site
-            val interaction = remember { MutableInteractionSource() }
-            val surface = if (hasWallpaper) {
-                colors.bgCard.copy(alpha = if (isDarkTheme) 0.84f else 0.90f)
-            } else {
-                colors.bgCard
-            }
-            Box {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(54.dp)
-                        .soodohPress(interaction, targetScale = 0.98f)
-                        .clip(rowShape)
-                        .background(surface)
-                        .border(SoodohMetrics.HairlineThin, colors.borderDefault.copy(alpha = 0.7f), rowShape)
-                        .clickable(
-                            interactionSource = interaction,
-                            indication = null,
-                            onClick = { onSiteClick(site) },
-                        )
-                        .padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    SiteFavicon(
-                        domainOrUrl = site.domain,
-                        fallbackLabel = site.name.firstOrNull()?.uppercase(),
-                        size = 28.dp,
-                        cornerRadius = 7.dp,
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        BasicText(
-                            text = site.name,
-                            style = SoodohType.Label.copy(
-                                color = colors.textDefault,
-                                fontWeight = FontWeight.Medium,
-                            ),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        BasicText(
-                            text = site.domain.removePrefix("www."),
-                            style = SoodohType.Caption.copy(color = colors.textMuted),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(totalContentHeightDp)
+                .pointerInput(folder.id, totalWidthPx) {
+                    val touchSlop = viewConfiguration.touchSlop
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        if (latestResizingId != null || latestOpenMenuKey != null) return@awaitEachGesture
+                        val hit = latestRects.firstOrNull { r ->
+                            down.position.x in r.left..(r.left + r.width) &&
+                                down.position.y in r.top..(r.top + r.height)
+                        } ?: return@awaitEachGesture
+                        val entry = hit.entry
+                        val keyStr = entry.stableKey
+                        val startPos = down.position
+                        var holdTriggered = false
+                        var movedBeforeHold = false
+                        var draggingLocal = false
+                        var activeEdgeSide = 0
+                        var edgeTimerJob: Job? = null
+                        var liveOwnerFolderId = folder.id
+                        val swapCooldowns = HashMap<String, Long>()
+
+                        val holdJob = scope.launch {
+                            delay(SoodohMotion.HOLD_GESTURE_DELAY_MS)
+                            if (!movedBeforeHold && !draggingLocal) {
+                                holdTriggered = true
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                if (entry is HomeGridEntry.Widget) onStartResize(entry.widget.id)
+                                onOpenMenu(keyStr)
+                            }
+                        }
+
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                    ?: event.changes.firstOrNull()
+                                    ?: break
+                                if (!change.pressed) {
+                                    holdJob.cancel()
+                                    edgeTimerJob?.cancel()
+                                    break
+                                }
+                                val totalDx = change.position.x - startPos.x
+                                val totalDy = change.position.y - startPos.y
+
+                                if (!holdTriggered) {
+                                    if (abs(totalDx) > touchSlop || abs(totalDy) > touchSlop) {
+                                        movedBeforeHold = true
+                                        holdJob.cancel()
+                                        break
+                                    }
+                                } else if (!draggingLocal) {
+                                    // Consume on Initial pass immediately after hold so verticalScroll NEVER scrolls before drag starts.
+                                    if (abs(totalDx) > touchSlop || abs(totalDy) > touchSlop) {
+                                        change.consume()
+                                    }
+                                    if (abs(totalDx) > holdToDragSlopPx || abs(totalDy) > holdToDragSlopPx) {
+                                        // Force-close dropdown immediately on drag start (bypassing 400ms open guard).
+                                        onForceDismissMenu()
+                                        onExitResize()
+                                        draggingLocal = true
+                                        draggingKey = keyStr
+                                        onDraggingChanged(true)
+                                        dragAnchorX = hit.left
+                                        dragAnchorY = hit.top
+                                        dragOffsetX = totalDx
+                                        dragOffsetY = totalDy
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        change.consume()
+                                    }
+                                } else {
+                                    val delta = change.positionChange()
+                                    // Consume on Initial pass so parent verticalScroll NEVER steals the drag.
+                                    change.consume()
+                                    dragOffsetX += delta.x
+                                    dragOffsetY += delta.y
+
+                                    val curFolders = latestFolders
+                                    val curIdx = curFolders.indexOfFirst { it.id == liveOwnerFolderId }.coerceAtLeast(0)
+                                    val livePrev = curFolders.getOrNull(curIdx - 1)
+                                    val liveNext = curFolders.getOrNull(curIdx + 1)
+                                    val fingerX = change.position.x
+                                    val desiredEdge = when {
+                                        fingerX <= edgeZonePx && livePrev != null -> -1
+                                        fingerX >= totalWidthPx - edgeZonePx && liveNext != null -> 1
+                                        else -> 0
+                                    }
+                                    if (desiredEdge != activeEdgeSide) {
+                                        edgeTimerJob?.cancel()
+                                        activeEdgeSide = desiredEdge
+                                        onEdgeHover(
+                                            desiredEdge,
+                                            when (desiredEdge) {
+                                                -1 -> livePrev?.name.orEmpty()
+                                                1 -> liveNext?.name.orEmpty()
+                                                else -> ""
+                                            },
+                                        )
+                                        if (desiredEdge != 0) {
+                                            val targetFolder = if (desiredEdge < 0) livePrev else liveNext
+                                            if (targetFolder != null) {
+                                                edgeTimerJob = scope.launch {
+                                                    delay(420L)
+                                                    val fromId = liveOwnerFolderId
+                                                    liveOwnerFolderId = targetFolder.id
+                                                    activeEdgeSide = 0
+                                                    onEdgeHover(0, "")
+                                                    swapCooldowns.clear()
+                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    onMoveEntryToFolder(fromId, keyStr, targetFolder.id)
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if (liveOwnerFolderId == folder.id) {
+                                        val curRects = latestRects
+                                        val draggedRect = curRects.firstOrNull { it.entry.stableKey == keyStr } ?: continue
+                                        val centerX = dragAnchorX + dragOffsetX + draggedRect.width / 2f
+                                        val centerY = dragAnchorY + dragOffsetY + draggedRect.height / 2f
+                                        val nowMs = SystemClock.elapsedRealtime()
+                                        val sameKindTarget = curRects
+                                            .filter { it.entry.stableKey != keyStr && it.entry::class == draggedRect.entry::class }
+                                            .filter { nowMs - (swapCooldowns[it.entry.stableKey] ?: 0L) > 160L }
+                                            .firstOrNull { r ->
+                                                centerX in r.left..(r.left + r.width) &&
+                                                    centerY in r.top..(r.top + r.height)
+                                            }
+                                        if (sameKindTarget != null) {
+                                            swapCooldowns[sameKindTarget.entry.stableKey] = nowMs
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onReorderEntries(folder.id, keyStr, sameKindTarget.entry.stableKey)
+                                        }
+                                    }
+                                }
+                            }
+                        } finally {
+                            holdJob.cancel()
+                            edgeTimerJob?.cancel()
+                            if (draggingLocal) {
+                                draggingKey = null
+                                dragOffsetX = 0f
+                                dragOffsetY = 0f
+                                onDraggingChanged(false)
+                            }
+                        }
                     }
-                    SoodohIcon(
-                        imageVector = PixelIcons.MoreVertical,
-                        contentDescription = "Shortcut options",
-                        tint = colors.textMuted,
-                        modifier = Modifier
-                            .size(16.dp)
-                            .clickable { onOpenMenu(s.stableKey) },
+                },
+        ) {
+            rects.forEach { rect ->
+                val entry = rect.entry
+                key(entry.stableKey) {
+                    val itemKey = entry.stableKey
+                    val isDragging = draggingKey == itemKey
+                    val animatedOffset by animateIntOffsetAsState(
+                        targetValue = IntOffset(rect.left.roundToInt(), rect.top.roundToInt()),
+                        animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
+                        label = "list_pos_$itemKey",
                     )
-                }
-                if (SystemClock.elapsedRealtime() - menuOpenedAtMs >= 0L) {
-                    SoodohDropdownMenu(
-                        expanded = openMenuEntryKey == s.stableKey,
-                        onDismissRequest = onDismissMenu,
+                    val effectiveOffset = if (isDragging) {
+                        IntOffset((dragAnchorX + dragOffsetX).roundToInt(), (dragAnchorY + dragOffsetY).roundToInt())
+                    } else {
+                        animatedOffset
+                    }
+                    val itemWidthDp by animateDpAsState(
+                        targetValue = with(density) { rect.width.toDp() },
+                        animationSpec = spring(dampingRatio = 0.84f, stiffness = 360f),
+                        label = "list_w_$itemKey",
+                    )
+                    val itemHeightDp by animateDpAsState(
+                        targetValue = with(density) { rect.height.toDp() },
+                        animationSpec = spring(dampingRatio = 0.84f, stiffness = 360f),
+                        label = "list_h_$itemKey",
+                    )
+                    val liftScale by animateFloatAsState(
+                        targetValue = if (isDragging) 1.035f else 1f,
+                        animationSpec = SoodohMotion.snappySpring(),
+                        label = "list_scale_$itemKey",
+                    )
+
+                    Box(
+                        modifier = Modifier
+                            .offset { effectiveOffset }
+                            .width(itemWidthDp)
+                            .height(itemHeightDp)
+                            .zIndex(if (isDragging) 20f else if (openMenuEntryKey == itemKey) 15f else 0f)
+                            .graphicsLayer {
+                                scaleX = liftScale
+                                scaleY = liftScale
+                            },
                     ) {
-                        SoodohDropdownHeader(title = site.name, subtitle = site.domain.removePrefix("www."))
-                        SoodohDropdownDivider()
-                        SoodohDropdownItem(icon = PixelIcons.Plus, label = "Open in new tab", onClick = { onOpenInNewTab(site) })
-                        SoodohDropdownItem(icon = PixelIcons.Tabs, label = "Open in background", onClick = { onOpenInBackground(site) })
-                        SoodohDropdownItem(icon = PixelIcons.Copy, label = "Copy link", onClick = { onCopySiteLink(site) })
-                        SoodohDropdownItem(icon = PixelIcons.Edit, label = "Edit shortcut", onClick = { onEditSite(site.id) })
-                        SoodohDropdownDivider()
-                        SoodohDropdownItem(icon = PixelIcons.Trash, label = "Remove", destructive = true, onClick = { onRemoveSite(site.id) })
+                        when (entry) {
+                            is HomeGridEntry.Widget -> {
+                                HomeWidgetCard(
+                                    widget = entry.widget,
+                                    hasWallpaper = hasWallpaper,
+                                    isDragging = isDragging,
+                                    menuExpanded = openMenuEntryKey == itemKey,
+                                    resizing = resizingWidgetId == entry.widget.id,
+                                    onDismissMenu = {
+                                        if (SystemClock.elapsedRealtime() - menuOpenedAtMs > 400L) onDismissMenu()
+                                    },
+                                    onResizeCommit = { sz -> onResizeWidget(entry.widget.id, sz) },
+                                    onExitResize = onExitResize,
+                                    onDelete = { onDeleteWidget(entry.widget.id) },
+                                )
+                            }
+                            is HomeGridEntry.Site -> {
+                                val site = entry.site
+                                val interaction = remember { MutableInteractionSource() }
+                                val surface = if (hasWallpaper) {
+                                    colors.bgCard.copy(alpha = if (isDarkTheme) 0.84f else 0.90f)
+                                } else {
+                                    colors.bgCard
+                                }
+                                Box(modifier = Modifier.fillMaxSize()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .soodohPress(interaction, targetScale = 0.98f)
+                                            .shadow(
+                                                elevation = if (isDragging) 12.dp else 0.dp,
+                                                shape = rowShape,
+                                                ambientColor = colors.shadowAmbient,
+                                                spotColor = colors.shadowSpot,
+                                            )
+                                            .clip(rowShape)
+                                            .background(surface)
+                                            .border(
+                                                width = if (isDragging) SoodohMetrics.Hairline else SoodohMetrics.HairlineThin,
+                                                color = if (isDragging) colors.brand500 else colors.borderDefault.copy(alpha = 0.7f),
+                                                shape = rowShape,
+                                            )
+                                            .clickable(
+                                                interactionSource = interaction,
+                                                indication = null,
+                                                onClick = { if (!isDragging) onSiteClick(site) },
+                                            )
+                                            .padding(horizontal = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        SiteFavicon(
+                                            domainOrUrl = site.domain,
+                                            fallbackLabel = site.name.firstOrNull()?.uppercase(),
+                                            size = 28.dp,
+                                            cornerRadius = 7.dp,
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            BasicText(
+                                                text = site.name,
+                                                style = SoodohType.Label.copy(
+                                                    color = colors.textDefault,
+                                                    fontWeight = FontWeight.Medium,
+                                                ),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            BasicText(
+                                                text = site.domain.removePrefix("www."),
+                                                style = SoodohType.Caption.copy(color = colors.textMuted),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        SoodohIcon(
+                                            imageVector = PixelIcons.MoreVertical,
+                                            contentDescription = "Shortcut options",
+                                            tint = colors.textMuted,
+                                            modifier = Modifier
+                                                .size(16.dp)
+                                                .clickable { onOpenMenu(itemKey) },
+                                        )
+                                    }
+                                    SoodohDropdownMenu(
+                                        expanded = openMenuEntryKey == itemKey,
+                                        onDismissRequest = onDismissMenu,
+                                    ) {
+                                        SoodohDropdownHeader(title = site.name, subtitle = site.domain.removePrefix("www."))
+                                        SoodohDropdownDivider()
+                                        SoodohDropdownItem(icon = PixelIcons.Plus, label = "Open in new tab", onClick = { onOpenInNewTab(site) })
+                                        SoodohDropdownItem(icon = PixelIcons.Tabs, label = "Open in background", onClick = { onOpenInBackground(site) })
+                                        SoodohDropdownItem(icon = PixelIcons.Copy, label = "Copy link", onClick = { onCopySiteLink(site) })
+                                        SoodohDropdownItem(icon = PixelIcons.Edit, label = "Edit shortcut", onClick = { onEditSite(site.id) })
+                                        SoodohDropdownDivider()
+                                        SoodohDropdownItem(icon = PixelIcons.Trash, label = "Remove", destructive = true, onClick = { onRemoveSite(site.id) })
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-        Spacer(Modifier.height(84.dp))
     }
 }
 

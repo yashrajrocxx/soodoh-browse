@@ -273,6 +273,8 @@ object ExtensionsManager {
             val popupRel = (root.optJSONObject("action")?.optString("default_popup", "")
                 ?.takeIf { it.isNotBlank() }
                 ?: root.optJSONObject("browser_action")?.optString("default_popup", "")
+                    ?.takeIf { it.isNotBlank() }
+                ?: root.optJSONObject("side_panel")?.optString("default_path", "")
                     ?.takeIf { it.isNotBlank() })
                 ?.trimStart('/')
             val optionsRel = (root.optJSONObject("options_ui")?.optString("page", "")

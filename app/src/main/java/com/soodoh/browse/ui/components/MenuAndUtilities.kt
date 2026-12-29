@@ -55,7 +55,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -111,15 +110,6 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
-
-private val CuratedTileSwatches: List<Color> = listOf(
-    Color.hsv(16f, 0.72f, 0.94f),   // Terracotta
-    Color.hsv(212f, 0.62f, 0.88f),  // Cobalt
-    Color.hsv(152f, 0.56f, 0.74f),  // Sage
-    Color.hsv(262f, 0.54f, 0.84f),  // Iris
-    Color.hsv(40f, 0.72f, 0.92f),   // Amber
-    Color.hsv(334f, 0.58f, 0.86f),  // Rose
-)
 
 /**
  * Floating Find-in-Page bar built purely on Soodoh boxy tokens & PixelIcons.
@@ -1568,28 +1558,8 @@ private fun PinCustomizerPanel(
     val colors = Soodoh.colors
     var name by remember(initialPin?.id) { mutableStateOf(initialPin?.name ?: "") }
     var url by remember(initialPin?.id) { mutableStateOf(initialPin?.url ?: "") }
-    var selectedColor by remember(initialPin?.id) { mutableStateOf(initialPin?.customColorArgb) }
 
     val previewDomain = remember(url) { extractCleanHost(url).ifBlank { initialPin?.domain ?: "example.com" } }
-    val previewShape = remember { RoundedCornerShape(14.dp) }
-    val targetPreviewSurface = remember(selectedColor, colors.bgCard, colors.bgInputSoft, colors.isLight) {
-        if (selectedColor != null) {
-            val tint = Color(selectedColor!!)
-            val mix = if (colors.isLight) 0.22f else 0.30f
-            Color(
-                red = colors.bgCard.red * (1f - mix) + tint.red * mix,
-                green = colors.bgCard.green * (1f - mix) + tint.green * mix,
-                blue = colors.bgCard.blue * (1f - mix) + tint.blue * mix,
-            )
-        } else {
-            colors.bgInputSoft
-        }
-    }
-    val previewSurface by animateColorAsState(
-        targetValue = targetPreviewSurface,
-        animationSpec = SoodohMotion.snappySpring(),
-        label = "pin_preview_bg",
-    )
 
     PanelHeader(
         title = title,
@@ -1602,44 +1572,79 @@ private fun PinCustomizerPanel(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 6.dp),
+            .padding(horizontal = 8.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Live preview matching Speed Dial proportions (56dp well, 36dp favicon)
+        // Minimal inline identity strip (no oversized center card)
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 2.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .size(56.dp)
-                    .clip(previewShape)
-                    .background(previewSurface)
-                    .border(
-                        SoodohMetrics.Hairline,
-                        selectedColor?.let { Color(it).copy(alpha = 0.45f) } ?: colors.borderDefault,
-                        previewShape,
-                    ),
+                    .size(42.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(colors.bgInputSoft)
+                    .border(SoodohMetrics.HairlineThin, colors.borderDefault, RoundedCornerShape(11.dp)),
                 contentAlignment = Alignment.Center,
             ) {
                 SiteFavicon(
                     domainOrUrl = previewDomain,
                     fallbackLabel = name.firstOrNull()?.uppercase() ?: previewDomain.firstOrNull()?.uppercase(),
-                    size = 36.dp,
-                    cornerRadius = 9.dp,
+                    size = 28.dp,
+                    cornerRadius = 7.dp,
                 )
             }
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(1.dp),
             ) {
+                BasicText(
+                    text = name.ifBlank { previewDomain.removePrefix("www.") },
+                    style = SoodohType.Label.copy(
+                        color = colors.textDefault,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                BasicText(
+                    text = previewDomain.removePrefix("www."),
+                    style = SoodohType.Caption.copy(color = colors.textMuted),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        // Clean full-width inputs
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                BasicText(
+                    text = "Name",
+                    style = SoodohType.Caption.copy(
+                        color = colors.textMuted,
+                        fontWeight = FontWeight.Medium,
+                    ),
+                )
                 SoodohInputField(
                     value = name,
                     placeholder = "Shortcut name",
                     onValueChange = { name = it },
                     imeAction = ImeAction.Next,
                     modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                BasicText(
+                    text = "URL",
+                    style = SoodohType.Caption.copy(
+                        color = colors.textMuted,
+                        fontWeight = FontWeight.Medium,
+                    ),
                 )
                 SoodohInputField(
                     value = url,
@@ -1648,80 +1653,9 @@ private fun PinCustomizerPanel(
                     imeAction = ImeAction.Done,
                     modifier = Modifier.fillMaxWidth(),
                     onImeAction = {
-                        if (url.isNotBlank()) onSave(name, url, selectedColor)
+                        if (url.isNotBlank()) onSave(name, url, null)
                     },
                 )
-            }
-        }
-
-        // Tile color swatches (Auto + curated HSV swatches)
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            BasicText(
-                text = "Tile color",
-                style = SoodohType.Label.copy(color = colors.textSubtle),
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                val autoSelected = selectedColor == null
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .clickable { selectedColor = null },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .background(colors.bgInputSoft)
-                            .border(
-                                width = if (autoSelected) 2.dp else SoodohMetrics.Hairline,
-                                color = if (autoSelected) colors.brand500 else colors.borderDarker,
-                                shape = CircleShape,
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        BasicText("A", style = SoodohType.Caption.copy(fontWeight = FontWeight.SemiBold, color = colors.textDefault))
-                    }
-                }
-
-                CuratedTileSwatches.forEach { swatch ->
-                    val argb = swatch.toArgb()
-                    val isSelected = selectedColor == argb
-                    Box(
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clip(CircleShape)
-                            .clickable { selectedColor = argb },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .background(swatch)
-                                .border(
-                                    width = if (isSelected) 2.dp else SoodohMetrics.HairlineThin,
-                                    color = if (isSelected) colors.textDefault else Color.Transparent,
-                                    shape = CircleShape,
-                                ),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (isSelected) {
-                                SoodohIcon(
-                                    imageVector = PixelIcons.Check,
-                                    contentDescription = "Selected color",
-                                    tint = colors.onBrand,
-                                    modifier = Modifier.size(14.dp),
-                                )
-                            }
-                        }
-                    }
-                }
             }
         }
 
@@ -1730,19 +1664,22 @@ private fun PinCustomizerPanel(
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 BasicText(
                     text = "Folder",
-                    style = SoodohType.Label.copy(color = colors.textSubtle),
+                    style = SoodohType.Caption.copy(
+                        color = colors.textMuted,
+                        fontWeight = FontWeight.Medium,
+                    ),
                 )
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(folders, key = { "mv_${it.id}" }) { f ->
                         val isCurrent = f.id == activeFolderId
                         Box(
                             modifier = Modifier
-                                .clip(CircleShape)
+                                .clip(RoundedCornerShape(10.dp))
                                 .background(if (isCurrent) colors.textDefault else colors.bgInputSoft)
                                 .border(
                                     SoodohMetrics.HairlineThin,
                                     if (isCurrent) colors.textDefault else colors.borderDefault,
-                                    CircleShape,
+                                    RoundedCornerShape(10.dp),
                                 )
                                 .clickable(enabled = !isCurrent) { onMoveToFolder(f.id) }
                                 .padding(horizontal = 12.dp, vertical = 6.dp),
@@ -1761,19 +1698,22 @@ private fun PinCustomizerPanel(
             }
         }
 
-        // Actions
+        // Balanced footer: compact danger icon + full-width primary Save action
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (onDelete != null) {
-                TactileLabelButton(
-                    label = "Remove",
-                    leadingIcon = PixelIcons.Trash,
+                TactileIconButton(
+                    icon = PixelIcons.Trash,
+                    contentDescription = "Remove shortcut",
                     variant = TactileButtonVariant.DangerSoft,
-                    fillWidth = true,
                     onClick = onDelete,
-                    modifier = Modifier.weight(0.9f),
+                    iconSize = 16.dp,
+                    visualSize = 42.dp,
                 )
             }
             TactileLabelButton(
@@ -1781,8 +1721,10 @@ private fun PinCustomizerPanel(
                 variant = TactileButtonVariant.Primary,
                 fillWidth = true,
                 enabled = url.isNotBlank(),
-                onClick = { onSave(name, url, selectedColor) },
-                modifier = Modifier.weight(1.2f),
+                onClick = { onSave(name, url, null) },
+                modifier = Modifier
+                    .weight(1f)
+                    .height(42.dp),
             )
         }
     }

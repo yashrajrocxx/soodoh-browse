@@ -34,6 +34,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -44,9 +45,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -74,11 +82,103 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 /**
- * Compact compact top tab bar with tight consistent spacing above the webpage:
- *  - No inline close (×) button - swipe up OR down on any tab chip to close it smoothly
- *  - Long-press any tab chip to open the Tab Actions sheet (Pin, Duplicate, Close others, Close)
+ * Adaptive surface palette derived from the live top bar backdrop so tabs and the [+] button
+ * blend naturally with dark, saturated, and light websites while keeping crisp contrast.
+ */
+private data class TopBarPalette(
+    val isDark: Boolean,
+    val isDefaultSurface: Boolean,
+    val activeBg: Color,
+    val inactiveBg: Color,
+    val activeBorder: Color,
+    val inactiveBorder: Color,
+    val activeText: Color,
+    val inactiveText: Color,
+    val badgeBg: Color,
+    val plusBg: Color,
+    val plusBorder: Color,
+    val plusIcon: Color,
+    val progressTrack: Color,
+    val shadowScale: Float,
+)
+
+@Composable
+private fun rememberTopBarPalette(barBackground: Color): TopBarPalette {
+    val colors = Soodoh.colors
+    return remember(barBackground, colors) {
+        val dr = abs(barBackground.red - colors.bgSidebar.red)
+        val dg = abs(barBackground.green - colors.bgSidebar.green)
+        val db = abs(barBackground.blue - colors.bgSidebar.blue)
+        val isDefault = dr < 0.03f && dg < 0.03f && db < 0.03f
+        if (isDefault) {
+            TopBarPalette(
+                isDark = colors.bgSidebar.luminance() < 0.45f,
+                isDefaultSurface = true,
+                activeBg = colors.bgCard,
+                inactiveBg = colors.bgSidebarSubtle,
+                activeBorder = colors.borderDarker,
+                inactiveBorder = colors.borderDefault,
+                activeText = colors.textDefault,
+                inactiveText = colors.textSubtle,
+                badgeBg = colors.bgInputSoft,
+                plusBg = colors.bgCard,
+                plusBorder = colors.borderDarker,
+                plusIcon = colors.textDefault,
+                progressTrack = colors.basicGrayAlpha8,
+                shadowScale = 1f,
+            )
+        } else {
+            val lum = barBackground.luminance()
+            val maxC = maxOf(barBackground.red, barBackground.green, barBackground.blue)
+            val minC = minOf(barBackground.red, barBackground.green, barBackground.blue)
+            val isSaturated = (maxC - minC) > 0.16f
+            val isDark = lum < 0.46f
+            if (isDark) {
+                TopBarPalette(
+                    isDark = true,
+                    isDefaultSurface = false,
+                    activeBg = Color.White.copy(alpha = if (isSaturated) 0.22f else 0.16f),
+                    inactiveBg = Color.White.copy(alpha = if (isSaturated) 0.11f else 0.075f),
+                    activeBorder = Color.White.copy(alpha = if (isSaturated) 0.30f else 0.22f),
+                    inactiveBorder = Color.White.copy(alpha = if (isSaturated) 0.16f else 0.11f),
+                    activeText = Color.White.copy(alpha = 0.96f),
+                    inactiveText = Color.White.copy(alpha = 0.72f),
+                    badgeBg = Color.White.copy(alpha = 0.14f),
+                    plusBg = Color.White.copy(alpha = if (isSaturated) 0.20f else 0.14f),
+                    plusBorder = Color.White.copy(alpha = if (isSaturated) 0.28f else 0.20f),
+                    plusIcon = Color.White.copy(alpha = 0.95f),
+                    progressTrack = Color.White.copy(alpha = 0.16f),
+                    shadowScale = 0f,
+                )
+            } else {
+                TopBarPalette(
+                    isDark = false,
+                    isDefaultSurface = false,
+                    activeBg = Color.White.copy(alpha = if (isSaturated) 0.90f else 0.92f),
+                    inactiveBg = Color.Black.copy(alpha = if (isSaturated) 0.06f else 0.045f),
+                    activeBorder = Color.Black.copy(alpha = if (isSaturated) 0.16f else 0.13f),
+                    inactiveBorder = Color.Black.copy(alpha = 0.08f),
+                    activeText = Color(0xFF141416),
+                    inactiveText = Color(0xFF141416).copy(alpha = 0.68f),
+                    badgeBg = Color.Black.copy(alpha = 0.07f),
+                    plusBg = Color.White.copy(alpha = 0.86f),
+                    plusBorder = Color.Black.copy(alpha = 0.13f),
+                    plusIcon = Color(0xFF141416),
+                    progressTrack = Color.Black.copy(alpha = 0.09f),
+                    shadowScale = 0.75f,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Compact top tab bar with tight consistent spacing above the webpage:
+ *  - No inline close (x) button: swipe up OR down on any tab chip to close it smoothly
+ *  - Long-press any tab chip to open the Tab Actions dropdown (Pin, Duplicate, Close others, Close)
  *  - Supports Settings toggle between Favicon-only (`ICON_ONLY`) and Favicon + site name (`ICON_AND_TITLE`)
- *  - Outer backdrop smoothly tracks webpage meta theme-color; chips and [+] stay 100% solid Soodoh tokens
+ *  - Outer backdrop smoothly tracks webpage meta theme-color; chips and [+] adapt contrast and translucency
+ *  - Scrolling tabs fade smoothly into the backdrop along the left edge of [+] (and left edge when scrolled)
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -99,12 +199,28 @@ fun TopTabBar(
     modifier: Modifier = Modifier,
 ) {
     val colors = Soodoh.colors
+    val palette = rememberTopBarPalette(barBackground)
     val listState = rememberLazyListState()
     val haptics = LocalHapticFeedback.current
     var openMenuTabId by remember { mutableStateOf<String?>(null) }
     val activeIdx = remember(tabs, activeTabId) {
         tabs.indexOfFirst { it.id == activeTabId }.coerceAtLeast(0)
     }
+    val canScrollBack by remember { derivedStateOf { listState.canScrollBackward } }
+    val canScrollFwd by remember { derivedStateOf { listState.canScrollForward } }
+    val leftFadeAlpha by animateFloatAsState(
+        targetValue = if (canScrollBack) 1f else 0f,
+        animationSpec = tween(160),
+        label = "top_tab_left_fade",
+    )
+    val rightFadeAlpha by animateFloatAsState(
+        targetValue = if (canScrollFwd) 1f else 0f,
+        animationSpec = tween(160),
+        label = "top_tab_right_fade",
+    )
+    val density = LocalDensity.current
+    val leftFadePx = with(density) { 18.dp.toPx() }
+    val rightFadePx = with(density) { 30.dp.toPx() }
 
     LaunchedEffect(activeIdx, tabs.size) {
         if (tabs.isNotEmpty()) {
@@ -137,78 +253,141 @@ fun TopTabBar(
                 .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 10.dp)
                 .height(32.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            LazyRow(
-                state = listState,
+            Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxHeight(),
-                contentPadding = PaddingValues(vertical = 0.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                    .fillMaxHeight()
+                    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                    .drawWithContent {
+                        drawContent()
+                        if (leftFadeAlpha > 0.01f && size.width > leftFadePx) {
+                            drawRect(
+                                brush = Brush.horizontalGradient(
+                                    colors = listOf(
+                                        Color.Black.copy(alpha = 1f - leftFadeAlpha),
+                                        Color.Black,
+                                    ),
+                                    startX = 0f,
+                                    endX = leftFadePx,
+                                ),
+                                topLeft = Offset.Zero,
+                                size = Size(leftFadePx, size.height),
+                                blendMode = BlendMode.DstIn,
+                            )
+                        }
+                        if (rightFadeAlpha > 0.01f && size.width > rightFadePx) {
+                            val startX = size.width - rightFadePx
+                            drawRect(
+                                brush = Brush.horizontalGradient(
+                                    colors = listOf(
+                                        Color.Black,
+                                        Color.Black.copy(alpha = 1f - rightFadeAlpha),
+                                    ),
+                                    startX = startX,
+                                    endX = size.width,
+                                ),
+                                topLeft = Offset(startX, 0f),
+                                size = Size(rightFadePx, size.height),
+                                blendMode = BlendMode.DstIn,
+                            )
+                        }
+                    },
             ) {
-                items(tabs, key = { it.id }) { tab ->
-                    val otherUnpinnedCount = remember(tabs, tab.id) {
-                        tabs.count { it.id != tab.id && !it.isPinned }
+                LazyRow(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .fillMaxHeight(),
+                    contentPadding = PaddingValues(end = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    items(tabs, key = { it.id }) { tab ->
+                        val otherUnpinnedCount = remember(tabs, tab.id) {
+                            tabs.count { it.id != tab.id && !it.isPinned }
+                        }
+                        TopTabChip(
+                            tab = tab,
+                            isActive = tab.id == activeTabId,
+                            style = tabBarStyle,
+                            palette = palette,
+                            menuExpanded = openMenuTabId == tab.id,
+                            otherUnpinnedCount = otherUnpinnedCount,
+                            onSelect = { onSelectTab(tab.id) },
+                            onClose = { onCloseTab(tab.id) },
+                            onLongPress = { openMenuTabId = tab.id },
+                            onDismissMenu = { openMenuTabId = null },
+                            onTogglePin = {
+                                openMenuTabId = null
+                                onTogglePinTab(tab.id)
+                            },
+                            onDuplicate = {
+                                openMenuTabId = null
+                                onDuplicateTab(tab.id)
+                            },
+                            onNewTab = {
+                                openMenuTabId = null
+                                onNewTab()
+                            },
+                            onCloseOthers = {
+                                openMenuTabId = null
+                                onCloseOtherTabs(tab.id)
+                            },
+                            modifier = Modifier.animateItem(
+                                fadeInSpec = SoodohMotion.snappySpring(),
+                                fadeOutSpec = tween(120),
+                                placementSpec = SoodohMotion.smoothSpring(),
+                            ),
+                        )
                     }
-                    TopTabChip(
-                        tab = tab,
-                        isActive = tab.id == activeTabId,
-                        style = tabBarStyle,
-                        menuExpanded = openMenuTabId == tab.id,
-                        otherUnpinnedCount = otherUnpinnedCount,
-                        onSelect = { onSelectTab(tab.id) },
-                        onClose = { onCloseTab(tab.id) },
-                        onLongPress = { openMenuTabId = tab.id },
-                        onDismissMenu = { openMenuTabId = null },
-                        onTogglePin = {
-                            openMenuTabId = null
-                            onTogglePinTab(tab.id)
-                        },
-                        onDuplicate = {
-                            openMenuTabId = null
-                            onDuplicateTab(tab.id)
-                        },
-                        onNewTab = {
-                            openMenuTabId = null
-                            onNewTab()
-                        },
-                        onCloseOthers = {
-                            openMenuTabId = null
-                            onCloseOtherTabs(tab.id)
-                        },
-                        modifier = Modifier.animateItem(
-                            fadeInSpec = SoodohMotion.snappySpring(),
-                            fadeOutSpec = tween(120),
-                            placementSpec = SoodohMotion.smoothSpring(),
-                        ),
-                    )
                 }
             }
 
-            // Solid, fixed Soodoh [+] button - tap opens a new tab with the URL sheet ready
+            // Adaptive [+] button matching the live top bar palette
             val plusShape = remember { RoundedCornerShape(SoodohRadii.Button) }
             val plusInteraction = remember { MutableInteractionSource() }
             val plusPressed by plusInteraction.collectIsPressedAsState()
             val plusElev by animateDpAsState(
-                targetValue = if (plusPressed) 1.dp else 3.dp,
+                targetValue = (if (plusPressed) 1.dp else 3.dp) * palette.shadowScale,
                 animationSpec = SoodohMotion.snappySpring(),
                 label = "plus_elev",
+            )
+            val plusBg by animateColorAsState(
+                targetValue = palette.plusBg,
+                animationSpec = tween(260, easing = SoodohMotion.SheetEasing),
+                label = "plus_bg",
+            )
+            val plusBorder by animateColorAsState(
+                targetValue = palette.plusBorder,
+                animationSpec = tween(260, easing = SoodohMotion.SheetEasing),
+                label = "plus_border",
+            )
+            val plusIconTint by animateColorAsState(
+                targetValue = palette.plusIcon,
+                animationSpec = tween(260, easing = SoodohMotion.SheetEasing),
+                label = "plus_icon",
             )
             Box(
                 modifier = Modifier
                     .size(32.dp)
                     .soodohPress(plusInteraction, targetScale = 0.92f)
-                    .shadow(
-                        elevation = plusElev,
-                        shape = plusShape,
-                        ambientColor = colors.shadowAmbient,
-                        spotColor = colors.shadowSpot,
+                    .then(
+                        if (plusElev > 0.dp) {
+                            Modifier.shadow(
+                                elevation = plusElev,
+                                shape = plusShape,
+                                ambientColor = colors.shadowAmbient,
+                                spotColor = colors.shadowSpot,
+                            )
+                        } else {
+                            Modifier
+                        },
                     )
                     .clip(plusShape)
-                    .background(colors.bgCard)
-                    .border(SoodohMetrics.Hairline, colors.borderDarker, plusShape)
+                    .background(plusBg)
+                    .border(SoodohMetrics.Hairline, plusBorder, plusShape)
                     .semantics { contentDescription = "New tab" }
                     .combinedClickable(
                         interactionSource = plusInteraction,
@@ -225,7 +404,7 @@ fun TopTabBar(
                 SoodohIcon(
                     imageVector = PixelIcons.Plus,
                     contentDescription = null,
-                    tint = colors.textDefault,
+                    tint = plusIconTint,
                     modifier = Modifier.size(14.dp),
                 )
             }
@@ -239,7 +418,7 @@ fun TopTabBar(
                     .padding(horizontal = 16.dp)
                     .height(SoodohMetrics.ProgressBarHeight)
                     .clip(RoundedCornerShape(2.dp))
-                    .background(colors.basicGrayAlpha8),
+                    .background(palette.progressTrack),
             ) {
                 Box(
                     modifier = Modifier
@@ -258,6 +437,7 @@ private fun TopTabChip(
     tab: TabState,
     isActive: Boolean,
     style: TabBarStyle,
+    palette: TopBarPalette,
     menuExpanded: Boolean,
     otherUnpinnedCount: Int,
     onSelect: () -> Unit,
@@ -296,32 +476,37 @@ private fun TopTabChip(
     val effectiveDragY = if (isDragging) rawDragY else settleY.value
     val dragProgress = (abs(effectiveDragY) / dismissDistancePx).coerceIn(0f, 1f)
 
-    // Solid fixed Soodoh surface tokens - zero transparency, zero website tint bleed
+    // Adaptive surface tokens blended smoothly with the active site backdrop
     val bgColor by animateColorAsState(
         targetValue = when {
-            menuExpanded -> colors.bgCard
-            isActive -> colors.bgCard
-            else -> colors.bgSidebarSubtle
+            menuExpanded -> palette.activeBg
+            isActive -> palette.activeBg
+            else -> palette.inactiveBg
         },
-        animationSpec = SoodohMotion.snappySpring(),
+        animationSpec = tween(240, easing = SoodohMotion.SheetEasing),
         label = "tab_chip_bg",
     )
     val borderColor by animateColorAsState(
         targetValue = when {
-            menuExpanded -> colors.brand500.copy(alpha = 0.65f)
-            isActive -> colors.borderDarker
-            else -> colors.borderDefault
+            menuExpanded -> colors.brand500.copy(alpha = 0.72f)
+            isActive -> palette.activeBorder
+            else -> palette.inactiveBorder
         },
-        animationSpec = SoodohMotion.snappySpring(),
+        animationSpec = tween(240, easing = SoodohMotion.SheetEasing),
         label = "tab_chip_border",
     )
+    val textColor by animateColorAsState(
+        targetValue = if (isActive || menuExpanded) palette.activeText else palette.inactiveText,
+        animationSpec = tween(240, easing = SoodohMotion.SheetEasing),
+        label = "tab_chip_text",
+    )
     val elevation by animateDpAsState(
-        targetValue = when {
+        targetValue = (when {
             menuExpanded -> 5.dp
             pressed -> 1.dp
             isActive -> 3.dp
             else -> 1.dp
-        },
+        }) * palette.shadowScale,
         animationSpec = SoodohMotion.snappySpring(),
         label = "tab_chip_elev",
     )
@@ -363,11 +548,17 @@ private fun TopTabChip(
                 scaleX = s
                 scaleY = s
             }
-            .shadow(
-                elevation = elevation,
-                shape = chipShape,
-                ambientColor = colors.shadowAmbient,
-                spotColor = colors.shadowSpot,
+            .then(
+                if (elevation > 0.dp) {
+                    Modifier.shadow(
+                        elevation = elevation,
+                        shape = chipShape,
+                        ambientColor = colors.shadowAmbient,
+                        spotColor = colors.shadowSpot,
+                    )
+                } else {
+                    Modifier
+                },
             )
             .clip(chipShape)
             .background(bgColor)
@@ -495,21 +686,21 @@ private fun TopTabChip(
                         modifier = Modifier
                             .size(18.dp)
                             .clip(RoundedCornerShape(4.dp))
-                            .background(colors.bgInputSoft),
+                            .background(palette.badgeBg),
                         contentAlignment = Alignment.Center,
                     ) {
                         if (tab.isPrivate) {
                             SoodohIcon(
                                 imageVector = PixelIcons.Shield,
                                 contentDescription = null,
-                                tint = if (isActive) colors.textDefault else colors.textSubtle,
+                                tint = textColor,
                                 modifier = Modifier.size(11.dp),
                             )
                         } else {
                             BasicText(
                                 text = badgeChar,
                                 style = SoodohType.Caption.copy(
-                                    color = if (isActive) colors.textDefault else colors.textSubtle,
+                                    color = textColor,
                                     fontWeight = FontWeight.SemiBold,
                                 ),
                             )
@@ -529,7 +720,7 @@ private fun TopTabChip(
                 BasicText(
                     text = chipLabel,
                     style = SoodohType.Caption.copy(
-                        color = if (isActive) colors.textDefault else colors.textSubtle,
+                        color = textColor,
                         fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
                     ),
                     maxLines = 1,
@@ -546,7 +737,7 @@ private fun TopTabChip(
                     .padding(3.dp)
                     .size(4.5.dp)
                     .clip(CircleShape)
-                    .background(colors.textSubtle),
+                    .background(palette.inactiveText),
             )
         }
 

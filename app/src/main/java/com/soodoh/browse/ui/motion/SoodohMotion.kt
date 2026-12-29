@@ -21,7 +21,6 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
-import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -66,15 +65,6 @@ object SoodohMotion {
         dampingRatio = 0.78f,
         stiffness = 620f,
     )
-
-    /** Dropdown menu and context popover transitions. */
-    fun popoverEnter(origin: TransformOrigin = TransformOrigin(0.5f, 0f)): EnterTransition =
-        fadeIn(tween(120, easing = SheetEasing)) +
-            scaleIn(snappySpring(), initialScale = 0.94f, transformOrigin = origin)
-
-    fun popoverExit(origin: TransformOrigin = TransformOrigin(0.5f, 0f)): ExitTransition =
-        fadeOut(tween(90, easing = SheetEasing)) +
-            scaleOut(tween(90, easing = SheetEasing), targetScale = 0.96f, transformOrigin = origin)
 
     /** Tab switcher cards and panel switch transitions. */
     val TabPanelEnter: EnterTransition =

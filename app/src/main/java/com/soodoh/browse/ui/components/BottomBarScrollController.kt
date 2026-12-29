@@ -34,9 +34,10 @@ class BottomBarScrollController(
     private var hasSeenScrollOffset: Boolean = false
     private var isFlung: Boolean = false
     private var drivenByFallbackGesture: Boolean = false
+    private var fallbackAccumPx: Float = 0f
     private var targetSnap: Float = 0f
 
-    // Crisp fast-out deceleration matching native native bottom-bar snap motion.
+    // Smooth, fluid ease-out matching natural browser bottom-bar motion (no harsh snap/jitter).
     private val snapInterpolator = PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f)
 
     /**
@@ -63,16 +64,17 @@ class BottomBarScrollController(
             }
             return
         }
-        drivenByFallbackGesture = false
 
-        // At top of page: always reveal cleanly.
+        // At top of page: only reveal cleanly if NOT actively driven by an inner-container feed (Shorts/Reels).
         if (scrollY <= 8) {
+            if (drivenByFallbackGesture) return
             lastScrollY = scrollY.coerceAtLeast(0)
             lastDy = 0
             hasSeenScrollOffset = true
             if (targetSnap != 0f || fractionState.floatValue > 0f) animateTo(0f)
             return
         }
+        drivenByFallbackGesture = false
 
         if (!hasSeenScrollOffset) {
             hasSeenScrollOffset = true
@@ -112,6 +114,7 @@ class BottomBarScrollController(
 
     /** Called by Chromium's `GestureStateListener.onFlingStartGesture`. */
     fun onCompositorFlingStart(scrollY: Int, maxScrollY: Int) {
+        if (drivenByFallbackGesture && scrollY <= 16) return
         if (maxScrollY < (travelPx * 0.6f).toInt()) return
         if (scrollY <= 8) {
             animateTo(0f)
@@ -128,6 +131,9 @@ class BottomBarScrollController(
     /** Called by Chromium's `GestureStateListener.onScrollEnded` / `onFlingEndGesture`. */
     fun onCompositorScrollEnded(scrollY: Int, maxScrollY: Int) {
         isFlung = false
+        // Inner-container SPAs (YouTube Shorts, Instagram Reels, TikTok) fire root onScrollEnded(0, 0)
+        // right after a swipe-up flick. Never let that snap the hidden bar back up!
+        if (drivenByFallbackGesture) return
         if (scrollY <= 16 || maxScrollY < (travelPx * 0.6f).toInt()) {
             animateTo(0f)
             return
@@ -136,28 +142,40 @@ class BottomBarScrollController(
     }
 
     /**
-     * Fallback 1:1 finger tracking strictly for inner-`div` / `overflow: auto` SPAs
+     * Fluid gesture-based bottom-bar control for inner-`div` / `overflow: auto` / `scroll-snap` SPAs
      * where Chromium's root document `maxVerticalScroll` is ~0.
-     * `dyPx > 0` means finger moved up (scrolling content down → hide bar).
+     * Accumulates gesture direction and smoothly animates hide/show instead of jittering per frame.
+     * `dyPx > 0` means finger moved up (hide bar); `dyPx < 0` means finger moved down (show bar).
      */
     fun onFallbackDrag(dyPx: Int) {
-        if (dyPx == 0) return
+        if (abs(dyPx) < 2) return
         drivenByFallbackGesture = true
-        val safeTravel = travelPx.coerceAtLeast(1f)
         lastDy = dyPx
-        snapTo((fractionState.floatValue + dyPx / safeTravel).coerceIn(0f, 1f))
+        fallbackAccumPx += dyPx
+        val commitThreshold = (travelPx * 0.36f).coerceAtLeast(36f)
+        if (fallbackAccumPx >= commitThreshold && targetSnap != 1f) {
+            fallbackAccumPx = 0f
+            animateTo(1f)
+        } else if (fallbackAccumPx <= -commitThreshold && targetSnap != 0f) {
+            fallbackAccumPx = 0f
+            animateTo(0f)
+        }
     }
 
     /**
-     * Fallback snap on `ACTION_UP`/`ACTION_CANCEL` for inner-`div` SPAs.
-     * `yVelocityPxPerSec < 0` means finger flicked up (scrolling down → hide bar).
+     * Fluid snap on `ACTION_UP`/`ACTION_CANCEL` for inner-`div` SPAs.
+     * `yVelocityPxPerSec < 0` means finger flicked up (hide bar); `> 0` means flicked down (show bar).
      */
     fun onFallbackDragEnd(yVelocityPxPerSec: Float) {
         drivenByFallbackGesture = true
-        if (abs(yVelocityPxPerSec) >= minFlingVelocityPx) {
-            animateTo(if (yVelocityPxPerSec < 0f) 1f else 0f)
-        } else {
-            snapFromCurrentPosition()
+        val accum = fallbackAccumPx
+        fallbackAccumPx = 0f
+        when {
+            yVelocityPxPerSec <= -minFlingVelocityPx * 0.7f -> animateTo(1f)
+            yVelocityPxPerSec >= minFlingVelocityPx * 0.7f -> animateTo(0f)
+            accum > 24f -> animateTo(1f)
+            accum < -24f -> animateTo(0f)
+            else -> snapFromCurrentPosition()
         }
     }
 
@@ -175,12 +193,14 @@ class BottomBarScrollController(
     fun show() {
         isFlung = false
         drivenByFallbackGesture = false
+        fallbackAccumPx = 0f
         animateTo(0f)
     }
 
     fun reset() {
         isFlung = false
         drivenByFallbackGesture = false
+        fallbackAccumPx = 0f
         lastScrollY = 0
         lastDy = 0
         hasSeenScrollOffset = false
@@ -217,8 +237,8 @@ class BottomBarScrollController(
 
         animator?.cancel()
         targetSnap = target
-        // Speedy distance-scaled duration: 95 ms for tiny snaps, up to 185 ms for full slide.
-        val durationMs = (distance * 185f).toLong().coerceIn(95L, 185L)
+        // Smooth, fluid distance-scaled duration (200 ms micro-settle up to 310 ms full slide).
+        val durationMs = (distance * 310f).toLong().coerceIn(200L, 310L)
         animator = ValueAnimator.ofFloat(start, target).apply {
             duration = durationMs
             interpolator = snapInterpolator

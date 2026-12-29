@@ -99,6 +99,7 @@ class CefriumTabPool {
     var onScrollEnded: ((tabId: String, scrollY: Int, maxScrollY: Int) -> Unit)? = null
     var onFallbackDrag: ((tabId: String, dyPx: Int) -> Unit)? = null
     var onFallbackDragEnd: ((tabId: String, yVelocityPxPerSec: Float) -> Unit)? = null
+    var isBottomBarHidden: (() -> Boolean)? = null
     var onLinkLongPress: ((String) -> Unit)? = null
     var onContextMenuRequest: ((tabId: String, menu: CefriumContextMenu) -> Unit)? = null
     var onDownloadEvent: ((tabId: String, event: DownloadEvent) -> Unit)? = null
@@ -534,6 +535,9 @@ fun BrowserViewport(
                         onFallbackDragEnd = { yVelocity ->
                             pool.onFallbackDragEnd?.invoke(tab.id, yVelocity)
                         }
+                        isBottomBarHidden = {
+                            pool.isBottomBarHidden?.invoke() == true
+                        }
                         onPullProgress = { p, armed ->
                             if (!pullRefreshing) {
                                 pullProgress = p
@@ -560,6 +564,9 @@ fun BrowserViewport(
                     engineView.onFallbackDragEnd = { yVelocity ->
                         pool.onFallbackDragEnd?.invoke(tab.id, yVelocity)
                     }
+                    engineView.isBottomBarHidden = {
+                        pool.isBottomBarHidden?.invoke() == true
+                    }
                     engineView.onPullProgress = { p, armed ->
                         if (!pullRefreshing) {
                             pullProgress = p
@@ -580,6 +587,7 @@ fun BrowserViewport(
                 onRelease = { engineView ->
                     engineView.onFallbackDrag = null
                     engineView.onFallbackDragEnd = null
+                    engineView.isBottomBarHidden = null
                     engineView.onPullProgress = null
                     engineView.onPullRelease = null
                     engineView.detach()

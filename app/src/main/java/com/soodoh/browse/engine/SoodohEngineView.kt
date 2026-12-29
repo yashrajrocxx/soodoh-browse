@@ -6,7 +6,9 @@ import android.content.ContextWrapper
 import android.util.AttributeSet
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
+import android.view.SurfaceView
 import android.view.VelocityTracker
+import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -64,7 +66,10 @@ class SoodohEngineView @JvmOverloads constructor(
     /** Called when finger lifts or gesture cancels (`shouldRefresh = true` only past `88.dp`). */
     var onPullRelease: ((shouldRefresh: Boolean) -> Unit)? = null
 
-    fun attach(session: SoodohTabSession) {
+    /** Optional check so swipe-down reveals a hidden bottom bar before arming pull-to-refresh. */
+    var isBottomBarHidden: (() -> Boolean)? = null
+
+    fun attach(session: SoodohTabSession, overlayMode: Boolean = false) {
         val prev = attachedSession
         if (prev != null && prev !== session) {
             prev.onNativePullStarted = null
@@ -105,6 +110,9 @@ class SoodohEngineView @JvmOverloads constructor(
             (container.parent as? ViewGroup)?.removeView(container)
             removeAllViews()
             addView(container, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        }
+        if (overlayMode) {
+            applyMediaOverlayZOrder(container)
         }
 
         if (!sameSession) {
@@ -153,8 +161,10 @@ class SoodohEngineView @JvmOverloads constructor(
                     ptrActive = false
                     ptrArmed = false
                     ptrAnchorY = downY
-                    // Allow top-edge pull-to-refresh even while the page is still loading
-                    pullEligible = session.currentScrollYPx() <= topEdgeTolerancePx
+                    // Allow top-edge pull-to-refresh only when the bottom bar isn't currently hidden
+                    // (so swipe-down on Shorts/Reels reveals the bottom bar cleanly instead of refreshing!).
+                    pullEligible = session.currentScrollYPx() <= topEdgeTolerancePx &&
+                        isBottomBarHidden?.invoke() != true
                 }
 
                 MotionEvent.ACTION_MOVE -> {
@@ -244,14 +254,18 @@ class SoodohEngineView @JvmOverloads constructor(
                             session.reload()
                         }
                     }
-                    if (trackingVerticalDrag && !session.compositorMovedThisGesture) {
+                    val absTotalY = abs(downY - ev.rawY)
+                    if ((trackingVerticalDrag || (!rejectedAsHorizontal && !ptrActive && absTotalY > touchSlop * 2f)) &&
+                        !session.compositorMovedThisGesture
+                    ) {
                         val endListener = onFallbackDragEnd
                         if (endListener != null) {
                             velocityTracker?.let { vt ->
                                 vt.addMovement(ev)
                                 vt.computeCurrentVelocity(1000)
-                                endListener.invoke(vt.yVelocity)
-                            } ?: endListener.invoke(0f)
+                                val vel = if (abs(vt.yVelocity) > 10f) vt.yVelocity else if (ev.rawY < downY) -900f else 900f
+                                endListener.invoke(vel)
+                            } ?: endListener.invoke(if (ev.rawY < downY) -900f else 900f)
                         }
                     }
                     trackingVerticalDrag = false
@@ -277,6 +291,16 @@ class SoodohEngineView @JvmOverloads constructor(
     private fun releaseVelocityTracker() {
         velocityTracker?.recycle()
         velocityTracker = null
+    }
+
+    private fun applyMediaOverlayZOrder(view: View) {
+        if (view is SurfaceView) {
+            view.setZOrderMediaOverlay(true)
+        } else if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                applyMediaOverlayZOrder(view.getChildAt(i))
+            }
+        }
     }
 
     private tailrec fun findActivity(ctx: Context?): Activity? = when (ctx) {

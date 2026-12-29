@@ -154,11 +154,11 @@ fun FloatingBottomBar(
     val pullingRight = rubberDragX > 1f
     val cueAlpha = ((dragProgress - 0.16f) / 0.50f).coerceIn(0f, 0.92f)
 
-    val sideShape = remember { RoundedCornerShape(12.dp) }
-    val centerShape = remember { RoundedCornerShape(12.dp) }
-    val sideBorderColor = if (colors.isLight) colors.borderDefault else colors.borderDarker
+    val sideShape = remember { RoundedCornerShape(14.dp) }
+    val centerShape = remember { RoundedCornerShape(14.dp) }
+    val sideBorderColor = if (colors.isLight) colors.borderDefault.copy(alpha = 0.92f) else colors.borderDarker
     val centerBorderColor by animateColorAsState(
-        targetValue = if (armedDir != 0) colors.textSubtle else colors.borderDarker,
+        targetValue = if (armedDir != 0) colors.brand500.copy(alpha = 0.55f) else colors.borderDarker,
         animationSpec = SoodohMotion.snappySpring(),
         label = "bar3_armed_border",
     )
@@ -173,26 +173,27 @@ fun FloatingBottomBar(
     Box(
         modifier = modifier
             .navigationBarsPadding()
-            .padding(bottom = 10.dp)
-            .height(48.dp)
+            .padding(bottom = 12.dp)
+            .height(50.dp)
             .testTag("floating_bottom_bar"),
         contentAlignment = Alignment.BottomCenter,
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             // LEFT: Home squircle nudges outward cleanly to reveal left chevron in open gutter
             FloatingSideButton(
                 icon = PixelIcons.Home,
                 contentDescription = "Home",
                 iconTint = if (isNewTab) colors.textDefault else colors.textSubtle,
+                isActive = isNewTab,
                 borderColor = sideBorderColor,
                 shape = sideShape,
                 onClick = onHomeClick,
                 modifier = Modifier
-                    .width(40.dp)
-                    .height(48.dp)
+                    .width(44.dp)
+                    .height(50.dp)
                     .graphicsLayer {
                         translationX = when {
                             pullingRight -> -gutterRevealPx * dragProgress
@@ -210,15 +211,15 @@ fun FloatingBottomBar(
             val centerInteraction = remember { MutableInteractionSource() }
             val centerPressed by centerInteraction.collectIsPressedAsState()
             val centerBg by animateColorAsState(
-                targetValue = if (centerPressed) colors.bgInputSoft else colors.bgCard,
+                targetValue = if (centerPressed) colors.bgInputSoft else colors.bgCard.copy(alpha = 0.96f),
                 animationSpec = SoodohMotion.snappySpring(),
                 label = "bar3_center_bg",
             )
             val centerElev by animateDpAsState(
                 targetValue = when {
-                    centerPressed -> 1.5.dp
-                    isSwiping -> 6.dp
-                    else -> 5.dp
+                    centerPressed -> 2.dp
+                    isSwiping -> 10.dp
+                    else -> 8.dp
                 },
                 animationSpec = SoodohMotion.snappySpring(),
                 label = "bar3_center_elev",
@@ -232,8 +233,8 @@ fun FloatingBottomBar(
             Box(
                 modifier = Modifier
                     .zIndex(2f)
-                    .width(164.dp)
-                    .height(48.dp),
+                    .width(186.dp)
+                    .height(50.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 // Dedicated outside left/right directional chevrons - never overlap pill text/icons
@@ -274,8 +275,8 @@ fun FloatingBottomBar(
 
                 Box(
                     modifier = Modifier
-                        .width(164.dp)
-                        .height(48.dp)
+                        .width(186.dp)
+                        .height(50.dp)
                         .graphicsLayer {
                             translationX = rubberDragX * 0.48f
                             scaleX = swipeScale
@@ -360,8 +361,8 @@ fun FloatingBottomBar(
                 ) {
                     Box(
                         modifier = Modifier
-                            .width(164.dp)
-                            .height(40.dp)
+                            .width(186.dp)
+                            .height(44.dp)
                             .soodohPress(centerInteraction, targetScale = 0.95f)
                             .shadow(
                                 elevation = centerElev,
@@ -376,7 +377,7 @@ fun FloatingBottomBar(
                                 color = centerBorderColor,
                                 shape = centerShape,
                             )
-                            .padding(horizontal = 11.dp)
+                            .padding(horizontal = 12.dp)
                             .clipToBounds(),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -391,7 +392,7 @@ fun FloatingBottomBar(
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
                                 modifier = Modifier.weight(1f, fill = false),
                             ) {
                                 // Keep leading icon anchored cleanly in place (never slides clumsily across pill)
@@ -401,22 +402,22 @@ fun FloatingBottomBar(
                                             imageVector = PixelIcons.Shield,
                                             contentDescription = null,
                                             tint = colors.textSubtle,
-                                            modifier = Modifier.size(13.dp),
+                                            modifier = Modifier.size(15.dp),
                                         )
                                     } else {
                                         SiteFavicon(
                                             domainOrUrl = domainOrUrl,
                                             fallbackLabel = fallbackChar,
-                                            size = 16.dp,
-                                            cornerRadius = 4.dp,
+                                            size = 18.dp,
+                                            cornerRadius = 5.dp,
                                         )
                                     }
                                 } else if (folderPageLabel != null) {
                                     SoodohIcon(
                                         imageVector = PixelIcons.Search,
                                         contentDescription = null,
-                                        tint = colors.textMuted,
-                                        modifier = Modifier.size(12.dp),
+                                        tint = colors.textSubtle,
+                                        modifier = Modifier.size(14.dp),
                                     )
                                 }
 
@@ -438,7 +439,7 @@ fun FloatingBottomBar(
                                     BasicText(
                                         text = label,
                                         style = SoodohType.Label.copy(
-                                            fontSize = 12.5.sp,
+                                            fontSize = 13.sp,
                                             fontWeight = FontWeight.Medium,
                                             letterSpacing = (-0.15).sp,
                                             color = colors.textDefault,
@@ -493,13 +494,14 @@ fun FloatingBottomBar(
             FloatingSideButton(
                 icon = PixelIcons.MoreVertical,
                 contentDescription = "More options",
-                iconTint = colors.textSubtle,
+                iconTint = colors.textDefault.copy(alpha = 0.85f),
+                isActive = false,
                 borderColor = sideBorderColor,
                 shape = sideShape,
                 onClick = onMoreClick,
                 modifier = Modifier
-                    .width(40.dp)
-                    .height(48.dp)
+                    .width(44.dp)
+                    .height(50.dp)
                     .graphicsLayer {
                         translationX = when {
                             pullingLeft -> gutterRevealPx * dragProgress
@@ -521,6 +523,7 @@ private fun FloatingSideButton(
     icon: ImageVector,
     contentDescription: String,
     iconTint: Color,
+    isActive: Boolean,
     borderColor: Color,
     shape: RoundedCornerShape,
     onClick: () -> Unit,
@@ -530,12 +533,16 @@ private fun FloatingSideButton(
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val bg by animateColorAsState(
-        targetValue = if (pressed) colors.bgInputSoft else colors.bgCard,
+        targetValue = when {
+            pressed -> colors.bgInputSoft
+            isActive -> colors.bgCard
+            else -> colors.bgCard.copy(alpha = 0.96f)
+        },
         animationSpec = SoodohMotion.snappySpring(),
         label = "bar3_side_bg",
     )
     val elev by animateDpAsState(
-        targetValue = if (pressed) 1.dp else 4.dp,
+        targetValue = if (pressed) 2.dp else 7.dp,
         animationSpec = SoodohMotion.snappySpring(),
         label = "bar3_side_elev",
     )
@@ -552,7 +559,7 @@ private fun FloatingSideButton(
     ) {
         Box(
             modifier = Modifier
-                .size(40.dp)
+                .size(44.dp)
                 .soodohPress(interaction, targetScale = 0.91f)
                 .shadow(
                     elevation = elev,
@@ -573,7 +580,7 @@ private fun FloatingSideButton(
                 imageVector = icon,
                 contentDescription = null,
                 tint = iconTint,
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier.size(19.dp),
             )
         }
     }
