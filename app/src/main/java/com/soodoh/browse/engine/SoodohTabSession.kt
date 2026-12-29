@@ -117,6 +117,9 @@ class SoodohTabSession(
     @Volatile
     internal var compositorMovedThisGesture: Boolean = false
     @Volatile
+    internal var lastKnownMaxScrollYPx: Int = 0
+    private var lastScrollUrlBase: String = ""
+    @Volatile
     internal var onNativePullStarted: (() -> Unit)? = null
     @Volatile
     internal var onNativePullReset: (() -> Unit)? = null
@@ -125,6 +128,7 @@ class SoodohTabSession(
     @Volatile
     var onExtensionPopupClose: (() -> Unit)? = null
     private var popupBridgeHandler: CefriumBrowser.ScriptHandler? = null
+    private var desktopViewportHandler: CefriumBrowser.ScriptHandler? = null
     private var popupQueryAttached: Boolean = false
     private var pendingPopupBridgeJs: String? = null
     private var pendingPopupBridgeOrigin: String? = null
@@ -199,7 +203,7 @@ class SoodohTabSession(
         b.setBackgroundMediaAllowed(true)
 
         if (_state.value.desktopMode) {
-            b.setUserAgentOverride(DESKTOP_USER_AGENT)
+            applyDesktopOverrideOnBrowser(b, enabled = true)
         }
 
         wireClients(b)
@@ -942,9 +946,12 @@ class SoodohTabSession(
 
     private fun scheduleThemeColorPasses(b: CefriumBrowser, url: String) {
         cancelPendingThemeExtractions()
+        val prevOrigin = extractCleanHost(lastThemeExtractionUrl)
+        val nextOrigin = extractCleanHost(url)
+        val originChanged = prevOrigin.isNotEmpty() && prevOrigin != nextOrigin
         lastThemeExtractionUrl = url
-        scheduleThemeColorExtraction(b, allowNull = true) { resolved ->
-            // Only schedule a delayed follow-up pass if the first pass did not resolve a color.
+        // Never flash back to null/default theme on same-origin reloads or SPA updates.
+        scheduleThemeColorExtraction(b, allowNull = originChanged) { resolved ->
             if (resolved == null && browser === b && lastThemeExtractionUrl == url) {
                 val r = Runnable {
                     if (browser === b && lastThemeExtractionUrl == url) {
@@ -982,6 +989,11 @@ class SoodohTabSession(
                 }
 
                 override fun onLoadStart(browser: CefriumBrowser, url: String) {
+                    val base = url.substringBefore('#')
+                    if (base.isNotEmpty() && base != lastScrollUrlBase) {
+                        lastScrollUrlBase = base
+                        lastKnownMaxScrollYPx = 0
+                    }
                     ensureScrollObserver(browser)
                     cancelPendingThemeExtractions()
                     installDocumentStartCosmetics(browser, url)
@@ -1036,6 +1048,9 @@ class SoodohTabSession(
                         scheduleThemeColorPasses(browser, url)
                         applyCosmeticFiltering(browser, includeGenericScan = true)
                         maybeInjectChromeWebStoreButton(browser, url)
+                        if (_state.value.desktopMode) {
+                            runCatching { browser.setZoomLevel(computeDesktopZoomLevel()) }
+                        }
                     }
                 }
 
@@ -1601,20 +1616,96 @@ class SoodohTabSession(
         _state.update { it.copy(desktopMode = enabled) }
         runOnMain {
             val b = browser ?: return@runOnMain
-            b.setUserAgentOverride(if (enabled) DESKTOP_USER_AGENT else "")
-            if (!reload) return@runOnMain
             val cur = runCatching { b.url }.getOrNull().orEmpty()
             val rewritten = when {
                 enabled && cur.contains("://m.") -> cur.replaceFirst("://m.", "://www.")
+                enabled && cur.contains("://mobile.") -> cur.replaceFirst("://mobile.", "://")
                 !enabled && cur.contains("://www.youtube.com") -> cur.replaceFirst("://www.youtube.com", "://m.youtube.com")
                 else -> cur
             }
-            if (rewritten.isNotBlank() && rewritten != cur) {
+            val needsRewrite = reload && rewritten.isNotBlank() && rewritten != cur
+            applyDesktopOverrideOnBrowser(b, enabled, reloadOnChange = reload && !needsRewrite)
+            if (needsRewrite) {
                 b.loadUrl(rewritten)
-            } else {
-                b.reload()
             }
         }
+    }
+
+    private fun applyDesktopOverrideOnBrowser(
+        b: CefriumBrowser,
+        enabled: Boolean,
+        reloadOnChange: Boolean = false,
+    ) {
+        clearDesktopViewportScript()
+        if (enabled) {
+            val crVer = runCatching { com.cefrium.Cefrium.getChromiumVersion() }.getOrNull()
+                ?.takeIf { it.isNotBlank() } ?: "158.0.0.0"
+            val major = crVer.substringBefore('.').ifBlank { "158" }
+            val ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$major.0.0.0 Safari/537.36"
+            val meta = runCatching {
+                com.cefrium.CefriumUserAgentMetadata.Builder()
+                    .setPlatform("Linux")
+                    .setPlatformVersion("6.6.0")
+                    .setArchitecture("x86")
+                    .setBitness("64")
+                    .setModel("")
+                    .setMobile(false)
+                    .setFullVersion(crVer)
+                    .build()
+            }.getOrNull()
+            runCatching {
+                if (meta != null) {
+                    b.setUserAgentOverride(ua, meta)
+                } else {
+                    b.setUserAgentOverride(ua)
+                }
+            }
+            // Install document-start wide viewport meta BEFORE reload so responsive sites render desktop immediately.
+            desktopViewportHandler = runCatching {
+                b.addDocumentStartJavaScript(DESKTOP_VIEWPORT_JS, setOf("*"))
+            }.getOrNull()
+            // Drive Chromium's native NavigationController desktop-mode flag (same path as Chrome/Brave Android).
+            val wc = runCatching { webContentsMethod?.invoke(b) as? WebContents }.getOrNull()
+            val toggledNative = runCatching {
+                wc?.navigationController?.setUseDesktopUserAgent(true, reloadOnChange, false)
+                wc?.navigationController != null
+            }.getOrDefault(false)
+            // Scale CEF zoom out so responsive desktop layouts (>= 1024px) render cleanly on phone screens.
+            runCatching { b.setZoomLevel(computeDesktopZoomLevel()) }
+            if (reloadOnChange && !toggledNative) {
+                runCatching { b.reload() }
+            }
+        } else {
+            runCatching {
+                b.setUserAgentOverride("", com.cefrium.CefriumUserAgentMetadata.engineDefault())
+            }.onFailure {
+                runCatching { b.setUserAgentOverride("") }
+            }
+            val wc = runCatching { webContentsMethod?.invoke(b) as? WebContents }.getOrNull()
+            val toggledNative = runCatching {
+                wc?.navigationController?.setUseDesktopUserAgent(false, reloadOnChange, false)
+                wc?.navigationController != null
+            }.getOrDefault(false)
+            runCatching { b.setZoomLevel(0.0) }
+            if (reloadOnChange && !toggledNative) {
+                runCatching { b.reload() }
+            }
+        }
+    }
+
+    /** Computes Chromium logarithmic zoom (`1.2^z`) so ~1120px desktop layouts fit comfortably on the screen. */
+    private fun computeDesktopZoomLevel(): Double {
+        val act = attachedActivity?.get() ?: return -5.8
+        val dm = act.resources.displayMetrics
+        val widthDp = dm.widthPixels / dm.density.coerceAtLeast(1f)
+        if (widthDp >= 1024f) return 0.0
+        val scale = (widthDp / 1120.0).coerceIn(0.28, 1.0)
+        return (kotlin.math.ln(scale) / kotlin.math.ln(1.2)).coerceIn(-6.8, 0.0)
+    }
+
+    private fun clearDesktopViewportScript() {
+        desktopViewportHandler?.let { runCatching { it.remove() } }
+        desktopViewportHandler = null
     }
 
     internal fun ensureScrollObserver(b: CefriumBrowser? = browser) {
@@ -1643,12 +1734,14 @@ class SoodohTabSession(
                 override fun onScrollStarted(scrollOffsetY: Int, scrollExtentY: Int, isDirectionUp: Boolean) {
                     rootScrollActive = true
                     val maxY = maxScrollY()
+                    if (maxY > 0) lastKnownMaxScrollYPx = maxY
                     val y = currentScrollY(scrollOffsetY)
                     activeDelegate()?.onScrollStarted(this@SoodohTabSession, y, maxY)
                 }
 
                 override fun onScrollOffsetOrExtentChanged(scrollOffsetY: Int, scrollExtentY: Int) {
                     val maxY = maxScrollY()
+                    if (maxY > 0) lastKnownMaxScrollYPx = maxY
                     val y = currentScrollY(scrollOffsetY)
                     // Only treat as real root scroll when the root document actually has room and moved past jitter.
                     // Prevents Reels / YouTube Shorts / inner-div feeds from suppressing fallback bar tracking.
@@ -1760,13 +1853,21 @@ class SoodohTabSession(
         rootScrollActive = false
     }
 
-    /** True when the current webpage's root document has vertical scroll room. */
-    internal fun isRootScrollable(): Boolean {
-        val wc = attachedWebContents ?: return false
+    /** True when the current webpage's root document has enough vertical scroll room to own the bottom bar. */
+    internal fun isRootScrollable(minScrollPx: Int = 16): Boolean {
+        val cur = currentMaxScrollYPx()
+        if (cur > 0) lastKnownMaxScrollYPx = cur
+        val effective = if (cur > 0) cur else if (_state.value.isLoading) lastKnownMaxScrollYPx else 0
+        return effective >= minScrollPx
+    }
+
+    /** Current vertical root document max scroll extent in pixels. */
+    internal fun currentMaxScrollYPx(): Int {
+        val wc = attachedWebContents ?: return 0
         return runCatching {
-            val rc = RenderCoordinates.fromWebContents(wc) ?: return false
-            rc.maxVerticalScrollPixInt > 16
-        }.getOrDefault(false)
+            val rc = RenderCoordinates.fromWebContents(wc) ?: return 0
+            rc.maxVerticalScrollPixInt.coerceAtLeast(0)
+        }.getOrDefault(0)
     }
 
     /** Current vertical root scroll offset in pixels (0 when at the top edge). */
@@ -1790,6 +1891,7 @@ class SoodohTabSession(
             pendingRestore = TabSnapshot(url, bytes)
             lastBackgroundedAtMs = 0L
             clearPopupBridge()
+            clearDesktopViewportScript()
             clearDocStartCosmeticScript()
             _state.update { it.copy(url = url ?: it.url, isHibernated = true, isLoading = false) }
             runCatching {
@@ -1817,6 +1919,7 @@ class SoodohTabSession(
             openerSession = null
             attachedActivity = null
             clearPopupBridge()
+            clearDesktopViewportScript()
             clearDocStartCosmeticScript()
             cancelPendingThemeExtractions()
             detachScrollObserver()
@@ -1853,8 +1956,24 @@ class SoodohTabSession(
             "view-source",
         )
 
-        private const val DESKTOP_USER_AGENT =
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+        private const val DESKTOP_VIEWPORT_JS = """
+            (function() {
+              if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
+              function applyViewport() {
+                var head = document.head || document.documentElement;
+                if (!head) return;
+                var m = document.querySelector('meta[name="viewport"]');
+                if (!m) {
+                  m = document.createElement('meta');
+                  m.setAttribute('name', 'viewport');
+                  head.appendChild(m);
+                }
+                m.setAttribute('content', 'width=1120, user-scalable=yes');
+              }
+              applyViewport();
+              document.addEventListener('DOMContentLoaded', applyViewport, { once: true });
+            })();
+        """
 
         private val YOUTUBE_AD_CLEANER_JS = """
             (function() {

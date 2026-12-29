@@ -187,6 +187,7 @@ fun TopTabBar(
     activeTabId: String,
     tabBarStyle: TabBarStyle,
     barBackground: Color,
+    targetBarBackground: Color = barBackground,
     activeTabLoading: Boolean,
     activeTabProgress: Float,
     onSelectTab: (String) -> Unit,
@@ -199,7 +200,8 @@ fun TopTabBar(
     modifier: Modifier = Modifier,
 ) {
     val colors = Soodoh.colors
-    val palette = rememberTopBarPalette(barBackground)
+    // Derive palette from the stable TARGET backdrop color so chips never flicker across luminance cliffs mid-animation.
+    val palette = rememberTopBarPalette(targetBarBackground)
     val listState = rememberLazyListState()
     val haptics = LocalHapticFeedback.current
     var openMenuTabId by remember { mutableStateOf<String?>(null) }

@@ -1,6 +1,7 @@
 package com.soodoh.browse.ui.components
 
 import android.animation.ValueAnimator
+import android.os.Handler
 import android.os.Looper
 import android.view.animation.PathInterpolator
 import androidx.compose.runtime.Stable
@@ -29,16 +30,36 @@ class BottomBarScrollController(
         get() = fractionState.floatValue
 
     private var animator: ValueAnimator? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val settleRunnable = Runnable {
+        if (!pullLocked && !drivenByFallbackGesture && fractionState.floatValue in 0.001f..0.999f) {
+            snapFromCurrentPosition()
+        }
+    }
     private var lastScrollY: Int = 0
     private var lastDy: Int = 0
     private var hasSeenScrollOffset: Boolean = false
     private var isFlung: Boolean = false
     private var drivenByFallbackGesture: Boolean = false
+    private var pullLocked: Boolean = false
     private var fallbackAccumPx: Float = 0f
     private var targetSnap: Float = 0f
 
     // Smooth, fluid ease-out matching natural browser bottom-bar motion (no harsh snap/jitter).
     private val snapInterpolator = PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f)
+
+    fun setPullLocked(locked: Boolean) {
+        pullLocked = locked
+        if (locked) {
+            mainHandler.removeCallbacks(settleRunnable)
+            isFlung = false
+            drivenByFallbackGesture = false
+            fallbackAccumPx = 0f
+            if (targetSnap != 0f || fractionState.floatValue > 0.001f) {
+                animateTo(0f)
+            }
+        }
+    }
 
     /**
      * Driven directly by Chromium's `GestureStateListener.onScrollOffsetOrExtentChanged`
@@ -49,6 +70,7 @@ class BottomBarScrollController(
         maxScrollY: Int,
         isDraggingOrFlinging: Boolean,
     ) {
+        if (pullLocked) return
         val safeTravel = travelPx.coerceAtLeast(1f)
         val clampedMax = maxScrollY.coerceAtLeast(0)
 
@@ -57,24 +79,33 @@ class BottomBarScrollController(
         // emitted when the feed switches URLs between items!
         if (clampedMax < (safeTravel * 0.6f).toInt()) {
             if (!drivenByFallbackGesture) {
+                mainHandler.removeCallbacks(settleRunnable)
                 lastScrollY = scrollY.coerceAtLeast(0)
                 lastDy = 0
                 hasSeenScrollOffset = false
-                if (targetSnap != 0f || fractionState.floatValue > 0f) animateTo(0f)
+                if (targetSnap != 0f || fractionState.floatValue > 0.001f) animateTo(0f)
             }
             return
         }
 
-        // At top of page: only reveal cleanly if NOT actively driven by an inner-container feed (Shorts/Reels).
-        if (scrollY <= 8) {
+        // Top deadzone: never flicker or nudge the bottom bar from top-edge overscroll bounce.
+        if (scrollY <= 32) {
             if (drivenByFallbackGesture) return
+            mainHandler.removeCallbacks(settleRunnable)
             lastScrollY = scrollY.coerceAtLeast(0)
             lastDy = 0
             hasSeenScrollOffset = true
-            if (targetSnap != 0f || fractionState.floatValue > 0f) animateTo(0f)
+            if (targetSnap != 0f || fractionState.floatValue > 0.001f) animateTo(0f)
             return
         }
-        drivenByFallbackGesture = false
+
+        if (drivenByFallbackGesture) {
+            drivenByFallbackGesture = false
+            lastScrollY = scrollY
+            lastDy = 0
+            hasSeenScrollOffset = true
+            return
+        }
 
         if (!hasSeenScrollOffset) {
             hasSeenScrollOffset = true
@@ -93,6 +124,7 @@ class BottomBarScrollController(
 
         // During a fling, snap immediately in the fling direction on fling.
         if (isFlung) {
+            mainHandler.removeCallbacks(settleRunnable)
             if (dy > 4) animateTo(1f)
             else if (dy < -4) animateTo(0f)
             return
@@ -102,6 +134,11 @@ class BottomBarScrollController(
         if (isDraggingOrFlinging || fractionState.floatValue in 0.001f..0.999f || abs(dy) >= 2) {
             val next = (fractionState.floatValue + dy / safeTravel).coerceIn(0f, 1f)
             snapTo(next)
+            if (next in 0.001f..0.999f) {
+                scheduleSettleCheck()
+            } else {
+                mainHandler.removeCallbacks(settleRunnable)
+            }
         }
     }
 
@@ -114,9 +151,10 @@ class BottomBarScrollController(
 
     /** Called by Chromium's `GestureStateListener.onFlingStartGesture`. */
     fun onCompositorFlingStart(scrollY: Int, maxScrollY: Int) {
+        if (pullLocked) return
         if (drivenByFallbackGesture && scrollY <= 16) return
         if (maxScrollY < (travelPx * 0.6f).toInt()) return
-        if (scrollY <= 8) {
+        if (scrollY <= 32) {
             animateTo(0f)
             return
         }
@@ -131,6 +169,8 @@ class BottomBarScrollController(
     /** Called by Chromium's `GestureStateListener.onScrollEnded` / `onFlingEndGesture`. */
     fun onCompositorScrollEnded(scrollY: Int, maxScrollY: Int) {
         isFlung = false
+        mainHandler.removeCallbacks(settleRunnable)
+        if (pullLocked) return
         // Inner-container SPAs (YouTube Shorts, Instagram Reels, TikTok) fire root onScrollEnded(0, 0)
         // right after a swipe-up flick. Never let that snap the hidden bar back up!
         if (drivenByFallbackGesture) return
@@ -148,7 +188,11 @@ class BottomBarScrollController(
      * `dyPx > 0` means finger moved up (hide bar); `dyPx < 0` means finger moved down (show bar).
      */
     fun onFallbackDrag(dyPx: Int) {
-        if (abs(dyPx) < 2) return
+        if (pullLocked || abs(dyPx) < 2) return
+        // Already fully shown and pulling down, or already hidden and pushing up: do nothing (prevents PTR flicker!).
+        if (dyPx < 0 && fractionState.floatValue <= 0.001f && targetSnap <= 0.001f) return
+        if (dyPx > 0 && fractionState.floatValue >= 0.999f && targetSnap >= 0.999f) return
+        mainHandler.removeCallbacks(settleRunnable)
         drivenByFallbackGesture = true
         lastDy = dyPx
         fallbackAccumPx += dyPx
@@ -167,9 +211,17 @@ class BottomBarScrollController(
      * `yVelocityPxPerSec < 0` means finger flicked up (hide bar); `> 0` means flicked down (show bar).
      */
     fun onFallbackDragEnd(yVelocityPxPerSec: Float) {
-        drivenByFallbackGesture = true
+        if (pullLocked) {
+            fallbackAccumPx = 0f
+            return
+        }
         val accum = fallbackAccumPx
         fallbackAccumPx = 0f
+        // Never latch fallback mode when the bar is already completely shown and user swiped/released downward.
+        if (yVelocityPxPerSec >= 0f && fractionState.floatValue <= 0.001f && targetSnap <= 0.001f && accum <= 24f) {
+            return
+        }
+        drivenByFallbackGesture = true
         when {
             yVelocityPxPerSec <= -minFlingVelocityPx * 0.7f -> animateTo(1f)
             yVelocityPxPerSec >= minFlingVelocityPx * 0.7f -> animateTo(0f)
@@ -191,6 +243,7 @@ class BottomBarScrollController(
     }
 
     fun show() {
+        mainHandler.removeCallbacks(settleRunnable)
         isFlung = false
         drivenByFallbackGesture = false
         fallbackAccumPx = 0f
@@ -198,8 +251,10 @@ class BottomBarScrollController(
     }
 
     fun reset() {
+        mainHandler.removeCallbacks(settleRunnable)
         isFlung = false
         drivenByFallbackGesture = false
+        pullLocked = false
         fallbackAccumPx = 0f
         lastScrollY = 0
         lastDy = 0
@@ -208,8 +263,14 @@ class BottomBarScrollController(
     }
 
     fun cancel() {
+        mainHandler.removeCallbacks(settleRunnable)
         animator?.cancel()
         animator = null
+    }
+
+    private fun scheduleSettleCheck() {
+        mainHandler.removeCallbacks(settleRunnable)
+        mainHandler.postDelayed(settleRunnable, 160L)
     }
 
     private fun snapTo(value: Float) {
@@ -224,6 +285,7 @@ class BottomBarScrollController(
 
     private fun animateTo(target: Float) {
         if (Looper.myLooper() != Looper.getMainLooper()) return
+        mainHandler.removeCallbacks(settleRunnable)
         val start = fractionState.floatValue
         val distance = abs(target - start)
         if (distance < 0.002f) {

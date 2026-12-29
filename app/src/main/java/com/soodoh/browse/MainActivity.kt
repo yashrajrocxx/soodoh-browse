@@ -343,6 +343,9 @@ class MainActivity : ComponentActivity() {
         tabPool.isBottomBarHidden = {
             scrollController.hideFraction > 0.25f
         }
+        tabPool.onPullLocked = { locked ->
+            scrollController.setPullLocked(locked)
+        }
 
         tabPool.onLinkLongPress = { url ->
             browserStore.openLinkPeek(url)
@@ -718,6 +721,7 @@ private fun SoodohBrowserRoot(
                             activeTabId = state.activeTabId,
                             tabBarStyle = state.settings.tabBarStyle,
                             barBackground = barBg,
+                            targetBarBackground = targetBarBg,
                             activeTabLoading = activeTab.isLoading,
                             activeTabProgress = activeTab.loadProgress,
                             onSelectTab = { id ->

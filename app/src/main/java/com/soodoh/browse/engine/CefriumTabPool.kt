@@ -100,6 +100,7 @@ class CefriumTabPool {
     var onFallbackDrag: ((tabId: String, dyPx: Int) -> Unit)? = null
     var onFallbackDragEnd: ((tabId: String, yVelocityPxPerSec: Float) -> Unit)? = null
     var isBottomBarHidden: (() -> Boolean)? = null
+    var onPullLocked: ((Boolean) -> Unit)? = null
     var onLinkLongPress: ((String) -> Unit)? = null
     var onContextMenuRequest: ((tabId: String, menu: CefriumContextMenu) -> Unit)? = null
     var onDownloadEvent: ((tabId: String, event: DownloadEvent) -> Unit)? = null
@@ -475,22 +476,10 @@ fun BrowserViewport(
     val cornerRadiusPx = with(density) { 16.dp.toPx() }
     val pullMaxOffsetPx = with(density) { 74.dp.toPx() }
 
-    var pullProgress by remember(tab.id) { mutableFloatStateOf(0f) }
-    var pullArmed by remember(tab.id) { mutableStateOf(false) }
-    var pullRefreshing by remember(tab.id) { mutableStateOf(false) }
-    val targetPull = if (pullRefreshing) 0.78f else pullProgress
-    val animatedPull by animateFloatAsState(
-        targetValue = targetPull,
-        animationSpec = SoodohMotion.snappySpring(),
-        label = "pull_refresh_progress",
-    )
-
-    LaunchedEffect(pullRefreshing) {
-        if (pullRefreshing) {
-            kotlinx.coroutines.delay(550L)
-            pullRefreshing = false
-        }
-    }
+    // Isolate pull-to-refresh state into its own composable so dragging NEVER recomposes AndroidView.
+    val pullProgressState = remember(tab.id) { mutableFloatStateOf(0f) }
+    val pullArmedState = remember(tab.id) { mutableStateOf(false) }
+    val pullRefreshingState = remember(tab.id) { mutableStateOf(false) }
 
     LaunchedEffect(tab.id) {
         pool.activeTabId = tab.id
@@ -538,17 +527,20 @@ fun BrowserViewport(
                         isBottomBarHidden = {
                             pool.isBottomBarHidden?.invoke() == true
                         }
+                        onPullLocked = { locked ->
+                            pool.onPullLocked?.invoke(locked)
+                        }
                         onPullProgress = { p, armed ->
-                            if (!pullRefreshing) {
-                                pullProgress = p
-                                pullArmed = armed
+                            if (!pullRefreshingState.value) {
+                                pullProgressState.floatValue = p
+                                pullArmedState.value = armed
                             }
                         }
                         onPullRelease = { shouldRefresh ->
-                            pullProgress = 0f
-                            pullArmed = false
+                            pullProgressState.floatValue = 0f
+                            pullArmedState.value = false
                             if (shouldRefresh) {
-                                pullRefreshing = true
+                                pullRefreshingState.value = true
                             }
                         }
                         val session = pool.sessionFor(tab)
@@ -558,28 +550,6 @@ fun BrowserViewport(
                 },
                 update = { engineView ->
                     engineView.clipToOutline = !isFullscreen
-                    engineView.onFallbackDrag = { dyPx ->
-                        pool.onFallbackDrag?.invoke(tab.id, dyPx)
-                    }
-                    engineView.onFallbackDragEnd = { yVelocity ->
-                        pool.onFallbackDragEnd?.invoke(tab.id, yVelocity)
-                    }
-                    engineView.isBottomBarHidden = {
-                        pool.isBottomBarHidden?.invoke() == true
-                    }
-                    engineView.onPullProgress = { p, armed ->
-                        if (!pullRefreshing) {
-                            pullProgress = p
-                            pullArmed = armed
-                        }
-                    }
-                    engineView.onPullRelease = { shouldRefresh ->
-                        pullProgress = 0f
-                        pullArmed = false
-                        if (shouldRefresh) {
-                            pullRefreshing = true
-                        }
-                    }
                     val session = pool.sessionFor(tab)
                     engineView.attach(session)
                     pool.syncLoadIfNeeded(session, tab)
@@ -588,6 +558,7 @@ fun BrowserViewport(
                     engineView.onFallbackDrag = null
                     engineView.onFallbackDragEnd = null
                     engineView.isBottomBarHidden = null
+                    engineView.onPullLocked = null
                     engineView.onPullProgress = null
                     engineView.onPullRelease = null
                     engineView.detach()
@@ -596,45 +567,14 @@ fun BrowserViewport(
             )
         }
 
-        // Mature rubber-band pull-to-refresh indicator (release past threshold to reload)
-        if (!isFullscreen && animatedPull > 0.02f) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .graphicsLayer {
-                        translationY = (animatedPull * pullMaxOffsetPx) - 18.dp.toPx()
-                        alpha = (animatedPull * 1.8f).coerceIn(0f, 1f)
-                        val s = 0.78f + animatedPull * 0.22f
-                        scaleX = s
-                        scaleY = s
-                    }
-                    .size(40.dp)
-                    .shadow(
-                        elevation = 8.dp,
-                        shape = CircleShape,
-                        ambientColor = colors.shadowAmbient,
-                        spotColor = colors.shadowSpot,
-                    )
-                    .clip(CircleShape)
-                    .background(if (pullArmed || pullRefreshing) colors.brand500 else colors.bgCard)
-                    .border(
-                        width = SoodohMetrics.Hairline,
-                        color = if (pullArmed || pullRefreshing) colors.brand500 else colors.borderDarker,
-                        shape = CircleShape,
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                SoodohIcon(
-                    imageVector = PixelIcons.Reload,
-                    contentDescription = "Pull to refresh",
-                    tint = if (pullArmed || pullRefreshing) colors.onBrand else colors.textDefault,
-                    modifier = Modifier
-                        .size(16.dp)
-                        .graphicsLayer {
-                            rotationZ = if (pullRefreshing) 360f else animatedPull * 300f
-                        },
-                )
-            }
+        if (!isFullscreen) {
+            PullToRefreshOverlay(
+                pullProgressState = pullProgressState,
+                pullArmedState = pullArmedState,
+                pullRefreshingState = pullRefreshingState,
+                pullMaxOffsetPx = pullMaxOffsetPx,
+                modifier = Modifier.align(Alignment.TopCenter),
+            )
         }
 
         tab.error?.let { err ->
@@ -683,6 +623,70 @@ fun BrowserViewport(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PullToRefreshOverlay(
+    pullProgressState: androidx.compose.runtime.MutableFloatState,
+    pullArmedState: androidx.compose.runtime.MutableState<Boolean>,
+    pullRefreshingState: androidx.compose.runtime.MutableState<Boolean>,
+    pullMaxOffsetPx: Float,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Soodoh.colors
+    val pullRefreshing = pullRefreshingState.value
+    val pullArmed = pullArmedState.value
+    val targetPull = if (pullRefreshing) 0.78f else pullProgressState.floatValue
+    val animatedPull by animateFloatAsState(
+        targetValue = targetPull,
+        animationSpec = SoodohMotion.snappySpring(),
+        label = "pull_refresh_progress",
+    )
+
+    LaunchedEffect(pullRefreshing) {
+        if (pullRefreshing) {
+            kotlinx.coroutines.delay(550L)
+            pullRefreshingState.value = false
+        }
+    }
+
+    if (animatedPull <= 0.02f) return
+    Box(
+        modifier = modifier
+            .graphicsLayer {
+                translationY = (animatedPull * pullMaxOffsetPx) - 18.dp.toPx()
+                alpha = (animatedPull * 1.8f).coerceIn(0f, 1f)
+                val s = 0.78f + animatedPull * 0.22f
+                scaleX = s
+                scaleY = s
+            }
+            .size(40.dp)
+            .shadow(
+                elevation = 8.dp,
+                shape = CircleShape,
+                ambientColor = colors.shadowAmbient,
+                spotColor = colors.shadowSpot,
+            )
+            .clip(CircleShape)
+            .background(if (pullArmed || pullRefreshing) colors.brand500 else colors.bgCard)
+            .border(
+                width = SoodohMetrics.Hairline,
+                color = if (pullArmed || pullRefreshing) colors.brand500 else colors.borderDarker,
+                shape = CircleShape,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        SoodohIcon(
+            imageVector = PixelIcons.Reload,
+            contentDescription = "Pull to refresh",
+            tint = if (pullArmed || pullRefreshing) colors.onBrand else colors.textDefault,
+            modifier = Modifier
+                .size(16.dp)
+                .graphicsLayer {
+                    rotationZ = if (pullRefreshing) 360f else animatedPull * 300f
+                },
+        )
     }
 }
 

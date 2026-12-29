@@ -267,10 +267,8 @@ fun SpeedDialHomepage(
     }
 
     BackHandler(enabled = openMenuEntryKey != null || resizingWidgetId != null) {
-        when {
-            openMenuEntryKey != null -> openMenuEntryKey = null
-            resizingWidgetId != null -> resizingWidgetId = null
-        }
+        openMenuEntryKey = null
+        resizingWidgetId = null
     }
 
     val hasWallpaper = homepageWallpaper != HomepageWallpaper.NONE
@@ -287,11 +285,12 @@ fun SpeedDialHomepage(
                     val now = SystemClock.elapsedRealtime()
                     // Ignore synthetic clicks bubbled up from lifting a long-press on a widget/tile.
                     if (menuFingerStillDown || now < suppressClicksUntilMs) return@clickable
-                    if (openMenuEntryKey != null && now - menuReleasedAtMs > 280L) {
+                    val hadMenu = openMenuEntryKey != null && now - menuReleasedAtMs > 280L
+                    val hadResize = resizingWidgetId != null
+                    if (hadMenu || hadResize) {
                         openMenuEntryKey = null
-                        suppressClicksUntilMs = now + 260L
-                    } else if (openMenuEntryKey == null && resizingWidgetId != null) {
                         resizingWidgetId = null
+                        suppressClicksUntilMs = now + 220L
                     }
                     if (editingPinId != null) onCancelEdit()
                 },

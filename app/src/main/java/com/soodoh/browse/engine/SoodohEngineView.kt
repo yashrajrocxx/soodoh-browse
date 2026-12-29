@@ -39,7 +39,9 @@ class SoodohEngineView @JvmOverloads constructor(
     private val density = context.resources.displayMetrics.density
     private val pullTriggerPx = 88f * density
     private val pullVisualMaxPx = 116f * density
-    private val topEdgeTolerancePx = 12
+    private val topEdgeTolerancePx = 32
+    // Matches BottomBarScrollController's travelPx * 0.6f threshold (~53.dp).
+    private val minRootScrollPx = (53f * density).toInt()
 
     private var downX = 0f
     private var downY = 0f
@@ -47,12 +49,16 @@ class SoodohEngineView @JvmOverloads constructor(
     private var pointerDownNow = false
     private var trackingVerticalDrag = false
     private var rejectedAsHorizontal = false
+    private var gestureOnRootScrollable = false
     private var velocityTracker: VelocityTracker? = null
 
     private var pullEligible = false
     private var ptrActive = false
+    private var ptrTriggeredThisGesture = false
     private var ptrAnchorY = 0f
     private var ptrArmed = false
+    private var lastReportedPullP = 0f
+    private var lastReportedPullArmed = false
 
     /** Called during fallback drag on inner-container SPAs (+dy = finger up / scroll down). */
     var onFallbackDrag: ((dyPx: Int) -> Unit)? = null
@@ -68,6 +74,9 @@ class SoodohEngineView @JvmOverloads constructor(
 
     /** Optional check so swipe-down reveals a hidden bottom bar before arming pull-to-refresh. */
     var isBottomBarHidden: (() -> Boolean)? = null
+
+    /** Locks/unlocks the bottom bar during an active top-edge pull-to-refresh gesture. */
+    var onPullLocked: ((Boolean) -> Unit)? = null
 
     fun attach(session: SoodohTabSession, overlayMode: Boolean = false) {
         val prev = attachedSession
@@ -89,11 +98,14 @@ class SoodohEngineView @JvmOverloads constructor(
         SoodohEngine.markActive(session)
 
         session.onNativePullStarted = {
-            if (pointerDownNow && !session.state.value.isFullscreen && !rejectedAsHorizontal && !ptrActive) {
+            // Only honor native pull start when this gesture is actually eligible (never fight hidden bottom bar or jump anchor).
+            if (pointerDownNow && pullEligible && !session.state.value.isFullscreen && !rejectedAsHorizontal && !ptrActive) {
                 ptrActive = true
-                ptrAnchorY = downY
+                ptrTriggeredThisGesture = true
+                ptrAnchorY = lastY
                 ptrArmed = false
                 trackingVerticalDrag = false
+                onPullLocked?.invoke(true)
             }
         }
         session.onNativePullReset = {
@@ -149,7 +161,8 @@ class SoodohEngineView @JvmOverloads constructor(
                 MotionEvent.ACTION_DOWN -> {
                     pointerDownNow = true
                     session.ensureScrollObserver()
-                    session.touchDownScrollYPx = session.currentScrollYPx()
+                    val curY = session.currentScrollYPx()
+                    session.touchDownScrollYPx = curY
                     session.compositorMovedThisGesture = false
                     releaseVelocityTracker()
                     velocityTracker = VelocityTracker.obtain().also { it.addMovement(ev) }
@@ -159,12 +172,14 @@ class SoodohEngineView @JvmOverloads constructor(
                     trackingVerticalDrag = false
                     rejectedAsHorizontal = false
                     ptrActive = false
+                    ptrTriggeredThisGesture = false
                     ptrArmed = false
                     ptrAnchorY = downY
+                    val barHidden = isBottomBarHidden?.invoke() == true
+                    gestureOnRootScrollable = session.isRootScrollable(minRootScrollPx)
                     // Allow top-edge pull-to-refresh only when the bottom bar isn't currently hidden
                     // (so swipe-down on Shorts/Reels reveals the bottom bar cleanly instead of refreshing!).
-                    pullEligible = session.currentScrollYPx() <= topEdgeTolerancePx &&
-                        isBottomBarHidden?.invoke() != true
+                    pullEligible = curY <= topEdgeTolerancePx && !barHidden
                 }
 
                 MotionEvent.ACTION_MOVE -> {
@@ -176,25 +191,36 @@ class SoodohEngineView @JvmOverloads constructor(
                         val dyRaw = prevY - ev.rawY
                         val totalDownFromStart = ev.rawY - downY
 
-                        // Start top-edge pull-to-refresh immediately on deliberate downward drag (no async wait)
+                        if (!gestureOnRootScrollable && session.currentMaxScrollYPx() >= minRootScrollPx && session.compositorMovedThisGesture) {
+                            gestureOnRootScrollable = true
+                            trackingVerticalDrag = false
+                        }
+
+                        // Start top-edge pull-to-refresh immediately on deliberate downward drag (no gap for fallback drag to steal).
                         if (!ptrActive &&
                             pullEligible &&
                             !session.compositorMovedThisGesture &&
                             session.currentScrollYPx() <= topEdgeTolerancePx &&
-                            totalDownFromStart > touchSlop * 1.5f &&
-                            totalDownFromStart > dx * 1.35f
+                            totalDownFromStart > touchSlop * 1.2f &&
+                            totalDownFromStart > dx * 1.25f
                         ) {
                             ptrActive = true
-                            ptrAnchorY = downY + touchSlop * 1.5f
+                            ptrTriggeredThisGesture = true
+                            ptrAnchorY = downY + touchSlop * 1.2f
                             ptrArmed = false
                             trackingVerticalDrag = false
+                            onPullLocked?.invoke(true)
                         }
 
                         if (ptrActive) {
                             val pullFromAnchor = ev.rawY - ptrAnchorY
                             if (pullFromAnchor <= 0f) {
                                 if (ptrArmed) ptrArmed = false
-                                onPullProgress?.invoke(0f, false)
+                                if (lastReportedPullP > 0f || lastReportedPullArmed) {
+                                    lastReportedPullP = 0f
+                                    lastReportedPullArmed = false
+                                    onPullProgress?.invoke(0f, false)
+                                }
                             } else {
                                 val progress = tanh((pullFromAnchor / pullVisualMaxPx).toDouble())
                                     .toFloat()
@@ -204,10 +230,15 @@ class SoodohEngineView @JvmOverloads constructor(
                                     performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                 }
                                 ptrArmed = nowArmed
-                                onPullProgress?.invoke(progress, nowArmed)
+                                if (abs(progress - lastReportedPullP) >= 0.008f || nowArmed != lastReportedPullArmed) {
+                                    lastReportedPullP = progress
+                                    lastReportedPullArmed = nowArmed
+                                    onPullProgress?.invoke(progress, nowArmed)
+                                }
                             }
-                        } else {
-                            // Hybrid bottom-bar swipe tracking (works on regular pages AND Reels / YT Shorts / Mix sheets)
+                        } else if (!gestureOnRootScrollable && !(pullEligible && ev.rawY > downY)) {
+                            // Hybrid bottom-bar swipe tracking strictly for non-root-scrollable SPAs (Shorts/Reels).
+                            // Never runs on normal scrollable pages (eliminates IPC race and bottom-bar flicker).
                             val dragListener = onFallbackDrag
                             if (dragListener != null) {
                                 if (session.compositorMovedThisGesture) {
@@ -249,13 +280,20 @@ class SoodohEngineView @JvmOverloads constructor(
                         ptrActive = false
                         ptrArmed = false
                         pullEligible = false
+                        lastReportedPullP = 0f
+                        lastReportedPullArmed = false
                         onPullRelease?.invoke(shouldRefresh)
+                        onPullLocked?.invoke(false)
                         if (shouldRefresh) {
                             session.reload()
                         }
+                    } else if (ptrTriggeredThisGesture) {
+                        onPullLocked?.invoke(false)
                     }
                     val absTotalY = abs(downY - ev.rawY)
-                    if ((trackingVerticalDrag || (!rejectedAsHorizontal && !ptrActive && absTotalY > touchSlop * 2f)) &&
+                    if (!gestureOnRootScrollable &&
+                        !ptrTriggeredThisGesture &&
+                        (trackingVerticalDrag || (!rejectedAsHorizontal && !ptrActive && absTotalY > touchSlop * 2f)) &&
                         !session.compositorMovedThisGesture
                     ) {
                         val endListener = onFallbackDragEnd
@@ -270,6 +308,7 @@ class SoodohEngineView @JvmOverloads constructor(
                     }
                     trackingVerticalDrag = false
                     rejectedAsHorizontal = false
+                    gestureOnRootScrollable = false
                     pullEligible = false
                     releaseVelocityTracker()
                 }
@@ -279,12 +318,15 @@ class SoodohEngineView @JvmOverloads constructor(
     }
 
     private fun cancelPull(notify: Boolean) {
-        if (ptrActive || ptrArmed) {
+        if (ptrActive || ptrArmed || lastReportedPullP > 0f) {
             ptrActive = false
             ptrArmed = false
+            lastReportedPullP = 0f
+            lastReportedPullArmed = false
             if (notify) {
                 onPullRelease?.invoke(false)
             }
+            onPullLocked?.invoke(false)
         }
     }
 
