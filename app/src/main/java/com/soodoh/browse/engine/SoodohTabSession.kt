@@ -215,11 +215,8 @@ class SoodohTabSession(
         if (initialDesktop != _state.value.desktopMode) {
             _state.update { it.copy(desktopMode = initialDesktop) }
         }
-        if (initialDesktop) {
-            applyDesktopOverrideOnBrowser(b, enabled = true)
-        } else {
-            lastDesktopOverrideApplied = false
-        }
+        SoodohEngine.ensureEnginePrefsApplied()
+        applyDesktopOverrideOnBrowser(b, enabled = initialDesktop)
 
         wireClients(b)
         ensureScrollObserver(b)
@@ -305,11 +302,7 @@ class SoodohTabSession(
         } else {
             SoodohPreferences.desktopSiteDefault.value
         }
-        if (initialDesktop) {
-            runCatching { applyDesktopOverrideOnBrowser(popup, enabled = true) }
-        } else {
-            lastDesktopOverrideApplied = false
-        }
+        runCatching { applyDesktopOverrideOnBrowser(popup, enabled = initialDesktop) }
         _state.update {
             it.copy(
                 url = resolvedUrl.ifBlank { "about:blank" },
@@ -909,8 +902,9 @@ class SoodohTabSession(
         val origin = "$scheme://$host"
         if (origin == cosmeticDocStartOrigin && cosmeticDocStartHandler != null) return
         val baseScript = AdBlockFilterManager.buildCosmeticScript(url).orEmpty()
-        val ytExtra = if (host.equals("youtube.com", ignoreCase = true) ||
-            host.endsWith(".youtube.com", ignoreCase = true)
+        val ytExtra = if (com.soodoh.browse.BuildConfig.ENABLE_YOUTUBE_AD_SKIP &&
+            (host.equals("youtube.com", ignoreCase = true) ||
+                host.endsWith(".youtube.com", ignoreCase = true))
         ) {
             YOUTUBE_AD_CLEANER_JS
         } else {
@@ -1758,22 +1752,32 @@ class SoodohTabSession(
         }
     }
 
+    private fun formattedAndroidPlatformVersion(): String {
+        val raw = android.os.Build.VERSION.RELEASE.orEmpty().trim()
+        val parts = raw.split('.').mapNotNull { it.takeWhile(Char::isDigit).takeIf(String::isNotEmpty) }
+        val major = parts.getOrNull(0) ?: "15"
+        val minor = parts.getOrNull(1) ?: "0"
+        val patch = parts.getOrNull(2) ?: "0"
+        return "$major.$minor.$patch"
+    }
+
     private fun applyDesktopOverrideOnBrowser(
         b: CefriumBrowser,
         enabled: Boolean,
     ) {
         clearDesktopViewportScript()
         val wc = runCatching { webContentsMethod?.invoke(b) as? WebContents }.getOrNull()
+        val crVer = runCatching { com.cefrium.Cefrium.getChromiumVersion() }.getOrNull()
+            ?.takeIf { it.isNotBlank() } ?: "158.0.8127.108"
+        val major = crVer.substringBefore('.').ifBlank { "158" }
+
         if (enabled) {
-            val crVer = runCatching { com.cefrium.Cefrium.getChromiumVersion() }.getOrNull()
-                ?.takeIf { it.isNotBlank() } ?: "158.0.0.0"
-            val major = crVer.substringBefore('.').ifBlank { "158" }
             val ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$major.0.0.0 Safari/537.36"
             val meta = runCatching {
                 com.cefrium.CefriumUserAgentMetadata.Builder()
-                    .addBrand("Chromium", major)
+                    .addBrand("Not;A=Brand", "99")
                     .addBrand("Google Chrome", major)
-                    .addBrand("Not_A Brand", "24")
+                    .addBrand("Chromium", major)
                     .setPlatform("Linux")
                     .setPlatformVersion("6.6.0")
                     .setArchitecture("x86")
@@ -1803,10 +1807,32 @@ class SoodohTabSession(
             needsZoomReset = false
             lastDesktopOverrideApplied = true
         } else {
+            // Reduced Chrome Android UA + aligned Sec-CH-UA* / navigator.userAgentData metadata
+            // across normal and private tabs so sites see consistent Chrome Mobile headers and hints.
+            val mobileUa = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$major.0.0.0 Mobile Safari/537.36"
+            val mobileMeta = runCatching {
+                com.cefrium.CefriumUserAgentMetadata.Builder()
+                    .addBrand("Not;A=Brand", "99")
+                    .addBrand("Google Chrome", major)
+                    .addBrand("Chromium", major)
+                    .setPlatform("Android")
+                    .setPlatformVersion(formattedAndroidPlatformVersion())
+                    .setArchitecture("")
+                    .setBitness("")
+                    .setModel(android.os.Build.MODEL.orEmpty())
+                    .setMobile(true)
+                    .setFullVersion(crVer)
+                    .addFormFactor("Mobile")
+                    .build()
+            }.getOrNull()
             runCatching {
-                b.setUserAgentOverride("", com.cefrium.CefriumUserAgentMetadata.engineDefault())
+                if (mobileMeta != null) {
+                    b.setUserAgentOverride(mobileUa, mobileMeta)
+                } else {
+                    b.setUserAgentOverride(mobileUa)
+                }
             }.onFailure {
-                runCatching { b.setUserAgentOverride("") }
+                runCatching { b.setUserAgentOverride("", com.cefrium.CefriumUserAgentMetadata.engineDefault()) }
             }
             runCatching {
                 wc?.navigationController?.setUseDesktopUserAgent(false, false, false)

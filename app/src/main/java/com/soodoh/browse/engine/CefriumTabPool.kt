@@ -498,15 +498,21 @@ fun BrowserViewport(
         }
     }
 
+    val backdropColor = remember(colors.isDark) {
+        if (colors.isDark) androidx.compose.ui.graphics.Color(0xFF0A0B0E) else androidx.compose.ui.graphics.Color.White
+    }
+    val backdropArgb = if (colors.isDark) 0xFF0A0B0E.toInt() else android.graphics.Color.WHITE
+
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(tokens.canvas),
+            .background(backdropColor),
     ) {
         key(tab.id) {
             AndroidView(
                 factory = { ctx ->
                     SoodohEngineView(ctx).apply {
+                        setBackgroundColor(backdropArgb)
                         layoutParams = ViewGroup.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -549,6 +555,7 @@ fun BrowserViewport(
                     }
                 },
                 update = { engineView ->
+                    engineView.setBackgroundColor(backdropArgb)
                     engineView.clipToOutline = !isFullscreen
                     val session = pool.sessionFor(tab)
                     engineView.attach(session)

@@ -207,7 +207,7 @@ object SoodohMetrics {
     val ButtonHeightCompact = 30.dp
     val ButtonHeightLarge = 42.dp
     val OmniboxHeight = 38.dp
-    val ProgressBarHeight = 1.5.dp
+    val ProgressBarHeight = 2.dp
 
     val Space4 = 4.dp
     val Space8 = 8.dp

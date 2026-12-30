@@ -16,12 +16,22 @@ import com.cefrium.CefriumResourceInterceptor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
 import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicInteger
+
+sealed interface PrefApplyState {
+    data object WaitingForProfile : PrefApplyState
+    data object AppliesOnFirstTab : PrefApplyState
+    data object Applied : PrefApplyState
+    data class Failed(val reason: String) : PrefApplyState
+}
 
 data class EngineDiagnostics(
     val cefriumVersion: String,
@@ -32,6 +42,7 @@ data class EngineDiagnostics(
     val zeroFrameRenderers: Int,
     val totalRenderFrames: Int,
     val prefStatus: Map<String, Boolean> = emptyMap(),
+    val prefStates: Map<String, PrefApplyState> = emptyMap(),
 )
 
 /**
@@ -125,6 +136,18 @@ object SoodohEngine {
 
     private val preconnectTimestamps = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val _prefStatus = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private val _prefStates = MutableStateFlow<Map<String, PrefApplyState>>(
+        mapOf(
+            "async_dns.enabled" to PrefApplyState.WaitingForProfile,
+            "net.network_prediction_options" to PrefApplyState.WaitingForProfile,
+            "worker.service_worker_auto_preload_enabled" to PrefApplyState.WaitingForProfile,
+            "safebrowsing.enabled" to PrefApplyState.WaitingForProfile,
+        ),
+    )
+    val prefStates: StateFlow<Map<String, PrefApplyState>> = _prefStates.asStateFlow()
+
+    @Volatile
+    private var prefsFullyApplied = false
 
     @Volatile
     var activeSession: WeakReference<SoodohTabSession>? = null
@@ -133,6 +156,22 @@ object SoodohEngine {
     fun prefSupportSnapshot(): Map<String, Boolean> = _prefStatus.toMap()
 
     fun isSafeBrowsingSupported(): Boolean? = _prefStatus["safebrowsing.enabled"]
+
+    private fun updatePrefState(key: String, state: PrefApplyState) {
+        val current = _prefStates.value
+        if (current[key] == state) return
+        _prefStates.value = current + (key to state)
+    }
+
+    /** Ensures profile-level Chromium prefs are applied before the first navigation or preconnect. */
+    fun ensureEnginePrefsApplied() {
+        if (!Cefrium.isInitialized() || prefsFullyApplied) return
+        synchronized(this) {
+            if (!Cefrium.isInitialized() || prefsFullyApplied) return
+            runCatching { applyEngineProfilePreferences() }
+                .onFailure { Log.w("SoodohEngine", "ensureEnginePrefsApplied failed", it) }
+        }
+    }
 
     fun warmUp(context: Context, engineConfig: SoodohEngineConfig = SoodohEngineConfig.forDevice(context)) {
         val appCtx = context.applicationContext
@@ -279,7 +318,9 @@ object SoodohEngine {
             if (!RustAdBlockNative.isLibraryLoaded) {
                 runCatching { Cefrium.downloadAndLoadEasyList(appCtx) }
             }
-            runCatching { Cefrium.loadYouTubeAdRules() }
+            if (com.soodoh.browse.BuildConfig.ENABLE_YOUTUBE_AD_SKIP) {
+                runCatching { Cefrium.loadYouTubeAdRules() }
+            }
         }
     }
 
@@ -386,14 +427,28 @@ object SoodohEngine {
         } else {
             null
         }
+        if (chromeProfile == null && prefService == null) {
+            val deferState = if (Cefrium.isInitialized()) {
+                PrefApplyState.AppliesOnFirstTab
+            } else {
+                PrefApplyState.WaitingForProfile
+            }
+            updatePrefState("async_dns.enabled", deferState)
+            updatePrefState("net.network_prediction_options", deferState)
+            updatePrefState("worker.service_worker_auto_preload_enabled", deferState)
+            updatePrefState("safebrowsing.enabled", deferState)
+            return
+        }
         applyBoolPref(prefService, "async_dns.enabled", true)
         applyPreloadingPrefsInternal(chromeProfile, prefService)
         applySafeBrowsingPrefsInternal(chromeProfile, prefService)
+        prefsFullyApplied = true
     }
 
     private fun applyBoolPref(prefService: Any?, key: String, value: Boolean): Boolean {
         if (prefService == null) {
             _prefStatus[key] = false
+            updatePrefState(key, PrefApplyState.AppliesOnFirstTab)
             return false
         }
         val ok = runCatching {
@@ -406,6 +461,7 @@ object SoodohEngine {
             readBack == value
         }.getOrDefault(false)
         _prefStatus[key] = ok
+        updatePrefState(key, if (ok) PrefApplyState.Applied else PrefApplyState.Failed("Not exposed by runtime"))
         Log.d("SoodohEngine", "pref($key=$value) -> $ok")
         return ok
     }
@@ -413,6 +469,7 @@ object SoodohEngine {
     private fun applyIntPref(prefService: Any?, key: String, value: Int): Boolean {
         if (prefService == null) {
             _prefStatus[key] = false
+            updatePrefState(key, PrefApplyState.AppliesOnFirstTab)
             return false
         }
         val ok = runCatching {
@@ -425,6 +482,7 @@ object SoodohEngine {
             readBack == value
         }.getOrDefault(false)
         _prefStatus[key] = ok
+        updatePrefState(key, if (ok) PrefApplyState.Applied else PrefApplyState.Failed("Not exposed by runtime"))
         Log.d("SoodohEngine", "pref($key=$value) -> $ok")
         return ok
     }
@@ -446,7 +504,12 @@ object SoodohEngine {
             false
         }
         val intPrefOk = applyIntPref(prefService, "net.network_prediction_options", mode.networkPredictionOption)
-        _prefStatus["net.network_prediction_options"] = bridgeOk || intPrefOk
+        val preloadOk = bridgeOk || intPrefOk
+        _prefStatus["net.network_prediction_options"] = preloadOk
+        updatePrefState(
+            "net.network_prediction_options",
+            if (preloadOk) PrefApplyState.Applied else PrefApplyState.Failed("Not exposed by runtime"),
+        )
         applyBoolPref(prefService, "preloading.prefetch_with_service_worker_enabled", enabled)
         applyBoolPref(prefService, "worker.service_worker_auto_preload_enabled", enabled)
     }
@@ -470,7 +533,12 @@ object SoodohEngine {
         }
         val boolOk = applyBoolPref(prefService, "safebrowsing.enabled", enabled)
         applyBoolPref(prefService, "safebrowsing.enhanced", enhanced)
-        _prefStatus["safebrowsing.enabled"] = bridgeOk || boolOk
+        val sbOk = bridgeOk || boolOk
+        _prefStatus["safebrowsing.enabled"] = sbOk
+        updatePrefState(
+            "safebrowsing.enabled",
+            if (sbOk) PrefApplyState.Applied else PrefApplyState.Failed("Not exposed by runtime"),
+        )
     }
 
     fun applyPreloadingPrefs() {
@@ -514,6 +582,7 @@ object SoodohEngine {
 
     fun preconnect(url: String) {
         if (!Cefrium.isInitialized() || url.isBlank()) return
+        ensureEnginePrefsApplied()
         val mode = SoodohPreferences.preloadPagesMode.value
         if (mode == PreloadPagesMode.OFF) return
         if (mode == PreloadPagesMode.STANDARD && isDataSaverRestricted()) return
@@ -813,6 +882,7 @@ object SoodohEngine {
             zeroFrameRenderers = if (initialized) runCatching { CefriumBrowser.zeroFrameRenderProcessCount() }.getOrDefault(0) else 0,
             totalRenderFrames = if (initialized) runCatching { CefriumBrowser.totalRenderFrameHostCount() }.getOrDefault(0) else 0,
             prefStatus = prefSupportSnapshot(),
+            prefStates = _prefStates.value,
         )
     }
 

@@ -180,6 +180,13 @@ data class SearchSuggestion(
 )
 
 @Immutable
+data class ClipboardHint(
+    val timestamp: Long,
+    val isLikelyUrl: Boolean,
+    val hasPlainText: Boolean,
+)
+
+@Immutable
 data class ClipboardSuggestion(
     val rawText: String,
     val displayLabel: String,
@@ -270,6 +277,7 @@ data class BrowserState(
     val isSearchOpen: Boolean = false,
     val searchQuery: String = "",
     val activeSiteChip: SiteSearchChip? = null,
+    val clipboardHint: ClipboardHint? = null,
     val clipboardSuggestion: ClipboardSuggestion? = null,
     val suggestions: List<SearchSuggestion> = emptyList(),
     val isSwitcherOpen: Boolean = false,

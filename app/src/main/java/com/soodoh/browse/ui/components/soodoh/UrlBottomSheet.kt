@@ -67,6 +67,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.soodoh.browse.state.BookmarkEntry
+import com.soodoh.browse.state.ClipboardHint
 import com.soodoh.browse.state.ClipboardSuggestion
 import com.soodoh.browse.state.HistoryEntry
 import com.soodoh.browse.state.SearchEngine
@@ -98,6 +99,7 @@ fun UrlBottomSheet(
     visible: Boolean,
     query: String,
     activeSiteChip: SiteSearchChip?,
+    clipboardHint: ClipboardHint? = null,
     clipboardSuggestion: ClipboardSuggestion?,
     suggestions: List<SearchSuggestion>,
     recentHistory: List<HistoryEntry>,
@@ -113,6 +115,7 @@ fun UrlBottomSheet(
     onCopyCurrentUrl: () -> Unit,
     onShareCurrentUrl: () -> Unit,
     onClipboardGo: (ClipboardSuggestion) -> Unit,
+    onClipboardPaste: () -> Unit = {},
     onSuggestionClick: (SearchSuggestion) -> Unit,
     onOpenUrl: (url: String, title: String?) -> Unit,
     onDismiss: () -> Unit,
@@ -521,7 +524,19 @@ fun UrlBottomSheet(
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    if (clipboardSuggestion != null && fieldValue.text.isEmpty()) {
+                    if (clipboardHint != null && clipboardHint.hasPlainText && fieldValue.text.isEmpty()) {
+                        item(key = "clipboard_hint") {
+                            ArcSheetRow(
+                                title = if (clipboardHint.isLikelyUrl) "Paste link & go" else "Paste from clipboard",
+                                subtitle = if (clipboardHint.isLikelyUrl) "Open copied link" else "Search or open copied text",
+                                domainForFavicon = null,
+                                leadingIcon = PixelIcons.Copy,
+                                highlight = clipboardHint.isLikelyUrl,
+                                onClick = onClipboardPaste,
+                                modifier = Modifier.animateItem(placementSpec = SoodohMotion.snappySpring()),
+                            )
+                        }
+                    } else if (clipboardSuggestion != null && fieldValue.text.isEmpty()) {
                         item(key = "clipboard") {
                             ArcSheetRow(
                                 title = clipboardSuggestion.displayLabel,

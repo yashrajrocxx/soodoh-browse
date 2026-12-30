@@ -637,7 +637,7 @@ private fun SoodohBrowserRoot(
         store.openNewTab(
             focusSearch = true,
             isPrivate = isPrivate,
-            clipboardText = readClipboardText(context),
+            clipboardHint = inspectClipboardSilently(context),
         )
     }
 
@@ -645,7 +645,7 @@ private fun SoodohBrowserRoot(
         scrollController.show()
         store.openSearch(
             prefillCurrentUrl = !activeTab.isNewTab,
-            clipboardText = readClipboardText(context),
+            clipboardHint = inspectClipboardSilently(context),
         )
     }
 
@@ -1068,6 +1068,7 @@ private fun SoodohBrowserRoot(
             visible = state.isSearchOpen,
             query = state.searchQuery,
             activeSiteChip = state.activeSiteChip,
+            clipboardHint = state.clipboardHint,
             clipboardSuggestion = state.clipboardSuggestion,
             suggestions = state.suggestions,
             recentHistory = state.history,
@@ -1082,7 +1083,7 @@ private fun SoodohBrowserRoot(
             onCycleEngine = { store.cycleSearchEngine() },
             onCopyCurrentUrl = {
                 val out = if (state.settings.stripTrackingLinks) stripTrackingParams(activeTab.url) else activeTab.url
-                copyToClipboard(context, out)
+                copyToClipboard(context, out, isSensitive = activeTab.isPrivate)
             },
             onShareCurrentUrl = {
                 val out = if (state.settings.stripTrackingLinks) stripTrackingParams(activeTab.url) else activeTab.url
@@ -1090,6 +1091,12 @@ private fun SoodohBrowserRoot(
                 store.closeSearch()
             },
             onClipboardGo = { clip -> store.navigateActiveTab(clip.targetUrl, null) },
+            onClipboardPaste = {
+                val raw = readClipboardText(context)
+                if (!raw.isNullOrBlank()) {
+                    store.navigateClipboardText(raw)
+                }
+            },
             onSuggestionClick = { s -> store.navigateActiveTab(s.targetUrl, s.title) },
             onOpenUrl = { url, title -> store.navigateActiveTab(url, title) },
             onDismiss = { store.closeSearch() },
@@ -1533,6 +1540,7 @@ private fun SoodohBrowserRoot(
 
         SettingsDialog(
             visible = showSettingsDialog,
+            store = store,
             settings = state.settings,
             archivedCount = state.archivedTabs.size,
             hibernationTimeout = hibernationTimeout,
@@ -1800,6 +1808,42 @@ private fun MenuRowDivider() {
     )
 }
 
+/**
+ * Inspects clipboard metadata ONLY (`primaryClipDescription`) so Android 12+ does not
+ * show an unsolicited "soodoh-browse pasted from your clipboard" SystemUI toast when opening Search.
+ */
+private fun inspectClipboardSilently(context: Context): com.soodoh.browse.state.ClipboardHint? {
+    return runCatching {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return null
+        val desc = cm.primaryClipDescription ?: return null
+
+        val isSensitive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            desc.extras?.getBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, false) == true
+        } else {
+            desc.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true
+        }
+        if (isSensitive) return null
+
+        val hasText = desc.hasMimeType(android.content.ClipDescription.MIMETYPE_TEXT_PLAIN) ||
+            desc.hasMimeType(android.content.ClipDescription.MIMETYPE_TEXT_HTML)
+        if (!hasText) return null
+
+        val likelyUrl = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            desc.classificationStatus == android.content.ClipDescription.CLASSIFICATION_COMPLETE
+        ) {
+            desc.getConfidenceScore(android.view.textclassifier.TextClassifier.TYPE_URL) >= 0.7f
+        } else {
+            false
+        }
+
+        com.soodoh.browse.state.ClipboardHint(
+            timestamp = desc.timestamp,
+            isLikelyUrl = likelyUrl,
+            hasPlainText = true,
+        )
+    }.getOrNull()
+}
+
 private fun readClipboardText(context: Context): String? {
     return runCatching {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -1808,10 +1852,21 @@ private fun readClipboardText(context: Context): String? {
     }.getOrNull()
 }
 
-private fun copyToClipboard(context: Context, text: String) {
+private fun copyToClipboard(context: Context, text: String, isSensitive: Boolean = false) {
     runCatching {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        cm?.setPrimaryClip(ClipData.newPlainText("Clean URL", text))
+        val clip = ClipData.newPlainText("Clean URL", text)
+        if (isSensitive) {
+            val extras = android.os.PersistableBundle().apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+                } else {
+                    putBoolean("android.content.extra.IS_SENSITIVE", true)
+                }
+            }
+            clip.description.extras = extras
+        }
+        cm?.setPrimaryClip(clip)
     }
 }
 

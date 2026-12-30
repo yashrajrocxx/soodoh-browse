@@ -1,0 +1,24 @@
+soodoh-browse — Open Source & Engine Notices
+============================================
+
+1. Cefrium Android SDK (com.cefrium:cefrium-sdk-core / cefrium-native-codecs / cefrium-gms)
+   - License: GNU Lesser General Public License v3.0 (LGPL-3.0)
+   - Source & Build Information: https://cefrium.com / https://github.com/cefrium
+   - Dynamic library `libcef.so` is distributed unmodified in arm64-v8a packaging
+     with full LGPL-3.0 notice and license text bundled alongside this application.
+
+2. Chromium & Chromium Embedded Framework (CEF)
+   - License: BSD 3-Clause License (and component licenses listed in Chromium credits)
+   - Copyright (c) The Chromium Authors & Marshall A. Greenblatt.
+
+3. adblock-rust (0.14.0)
+   - License: Mozilla Public License 2.0 (MPL-2.0)
+   - Copyright (c) Brave Software, Inc.
+   - Source: https://github.com/brave/adblock-rust
+
+4. AndroidX Jetpack Compose, Credentials, ProfileInstaller & Kotlin Coroutines
+   - License: Apache License 2.0
+   - Copyright (c) The Android Open Source Project & JetBrains s.r.o.
+
+Full license texts for GNU LGPL v3.0 and GNU GPL v3.0 are included in this app
+under About -> Open source licenses.

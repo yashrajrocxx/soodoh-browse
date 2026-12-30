@@ -131,7 +131,11 @@ class BrowserStore(
         persist()
     }
 
-    fun openSearch(prefillCurrentUrl: Boolean = false, clipboardText: String? = null) {
+    fun openSearch(
+        prefillCurrentUrl: Boolean = false,
+        clipboardText: String? = null,
+        clipboardHint: ClipboardHint? = null,
+    ) {
         val current = _state.value
         val prefill = if (prefillCurrentUrl && !current.activeTab.isNewTab) current.activeTab.url else ""
         val clipSuggestion = parseClipboard(clipboardText, current.settings.searchEngine)
@@ -140,6 +144,7 @@ class BrowserStore(
                 isSearchOpen = true,
                 searchQuery = prefill,
                 activeSiteChip = null,
+                clipboardHint = clipboardHint,
                 clipboardSuggestion = clipSuggestion,
                 isIslandCollapsed = false,
                 activePanel = OverlayPanel.NONE,
@@ -149,6 +154,18 @@ class BrowserStore(
         }
         refreshSuggestions(prefill, null, immediate = true)
         SoodohEngine.preconnect("https://${current.settings.searchEngine.domain}")
+    }
+
+    fun navigateClipboardText(raw: String?) {
+        val cleaned = raw?.trim().orEmpty()
+        if (cleaned.isEmpty()) return
+        val engine = _state.value.settings.searchEngine
+        val target = if (isLikelyUrl(cleaned)) {
+            normalizeNavigableUrl(cleaned)
+        } else {
+            "${engine.queryUrlPrefix}${encodeQueryParam(cleaned)}"
+        }
+        navigateActiveTab(target, null)
     }
 
     fun closeSearch() {
@@ -551,6 +568,7 @@ class BrowserStore(
         switchToIt: Boolean = true,
         isPrivate: Boolean = false,
         clipboardText: String? = null,
+        clipboardHint: ClipboardHint? = null,
         parentTabId: String? = null,
         forceWebTab: Boolean = false,
     ): String {
@@ -621,6 +639,7 @@ class BrowserStore(
                 isSearchOpen = willOpenSearch,
                 searchQuery = "",
                 activeSiteChip = null,
+                clipboardHint = if (willOpenSearch) clipboardHint else state.clipboardHint,
                 clipboardSuggestion = if (willOpenSearch) clipSuggestion else state.clipboardSuggestion,
                 suggestions = if (willOpenSearch) emptyList() else state.suggestions,
                 isIslandCollapsed = false,
@@ -645,12 +664,17 @@ class BrowserStore(
         if (hp.isBlank() || hp.equals(NEW_TAB_URL, ignoreCase = true)) {
             val active = _state.value.activeTab
             if (active.isNewTab) return
+            // Release the previous page's native browser session so tapping a new Home shortcut
+            // never flashes the previous site's last painted frame before navigation paints.
+            onDestroyWebViews(listOf(active.id))
             val updated = active.copy(
                 title = if (active.isPrivate) "Private Tab" else "New Tab",
                 url = NEW_TAB_URL,
                 domain = "",
                 isLoading = false,
                 loadProgress = 1f,
+                canGoBack = false,
+                canGoForward = false,
                 error = null,
                 navVersion = active.navVersion + 1,
                 themeColor = null,
@@ -1995,4 +2019,67 @@ class BrowserStore(
 
     private inline fun <reified T : Enum<T>> enumOrDefault(name: String?, default: T): T =
         runCatching { if (name.isNullOrBlank()) default else enumValueOf<T>(name) }.getOrDefault(default)
+
+    fun exportBackupSnapshot(): BrowserState = _state.value
+
+    fun restoreRollbackSnapshot(snapshot: BrowserState) {
+        _state.value = snapshot
+        persist()
+    }
+
+    fun applyBackupSnapshot(
+        speedDialFolders: List<SpeedDialFolder>,
+        bookmarkFolders: List<BookmarkFolder>,
+        bookmarks: List<BookmarkEntry>,
+        settings: BrowserSettings,
+        replaceExisting: Boolean,
+    ) {
+        _state.update { cur ->
+            val nextSdFolders = if (replaceExisting) {
+                speedDialFolders.ifEmpty { cur.speedDialFolders }
+            } else {
+                val byName = cur.speedDialFolders.associateBy { it.name.lowercase() }.toMutableMap()
+                speedDialFolders.forEach { incoming ->
+                    val key = incoming.name.lowercase()
+                    val existing = byName[key]
+                    if (existing == null) {
+                        byName[key] = incoming
+                    } else {
+                        val existingUrls = existing.sites.map { it.url.trimEnd('/').lowercase() }.toSet()
+                        val newSites = incoming.sites.filterNot { it.url.trimEnd('/').lowercase() in existingUrls }
+                        byName[key] = existing.copy(sites = existing.sites + newSites)
+                    }
+                }
+                byName.values.toList()
+            }
+
+            val nextBmFolders = if (replaceExisting) {
+                bookmarkFolders
+            } else {
+                val seenIds = cur.bookmarkFolders.map { it.id }.toSet()
+                cur.bookmarkFolders + bookmarkFolders.filterNot { it.id in seenIds }
+            }
+
+            val nextBookmarks = if (replaceExisting) {
+                bookmarks
+            } else {
+                val seenUrls = cur.bookmarks.map { it.url.trimEnd('/').lowercase() }.toSet()
+                cur.bookmarks + bookmarks.filterNot { it.url.trimEnd('/').lowercase() in seenUrls }
+            }
+
+            val nextSettings = settings.copy(
+                homepageWallpaperPhotoPath = cur.settings.homepageWallpaperPhotoPath,
+            )
+
+            cur.copy(
+                speedDialFolders = nextSdFolders,
+                pins = nextSdFolders.flatMap { it.sites },
+                activeFolderIndex = cur.activeFolderIndex.coerceIn(0, (nextSdFolders.lastIndex).coerceAtLeast(0)),
+                bookmarkFolders = nextBmFolders,
+                bookmarks = nextBookmarks,
+                settings = nextSettings,
+            )
+        }
+        persist()
+    }
 }

@@ -370,4 +370,60 @@ object SoodohPreferences {
         _tabHibernationTimeout.value = timeout
         SoodohEngine.scheduleIdleHibernationSweep()
     }
+
+    fun restoreShieldHosts(context: Context, hosts: Set<String>) {
+        init(context)
+        val clean = hosts.map { it.lowercase() }.filter { it.isNotBlank() }.toSet()
+        _shieldDisabledHosts.value = clean
+        prefs?.edit()?.putStringSet(KEY_SHIELD_DISABLED_HOSTS, clean)?.apply()
+        SoodohEngine.syncAdBlockExceptions(clean)
+    }
+
+    fun applyBackupPrefs(
+        context: Context,
+        adBlockEnabled: Boolean,
+        blockThirdPartyCookies: Boolean,
+        desktopSiteDefault: Boolean,
+        desktopEnabledHosts: Set<String>,
+        desktopDisabledHosts: Set<String>,
+        shieldDisabledHosts: Set<String>,
+        tabHibernationTimeoutKey: String,
+        preloadPagesModeKey: String,
+        safeBrowsingModeKey: String,
+        replaceExisting: Boolean,
+    ) {
+        init(context)
+        val mergedShields = if (replaceExisting) shieldDisabledHosts else (_shieldDisabledHosts.value + shieldDisabledHosts)
+        val mergedDeskOn = if (replaceExisting) desktopEnabledHosts else (_desktopEnabledHosts.value + desktopEnabledHosts)
+        val mergedDeskOff = if (replaceExisting) desktopDisabledHosts else (_desktopDisabledHosts.value + desktopDisabledHosts)
+
+        _adBlockEnabled.value = adBlockEnabled
+        _blockThirdPartyCookies.value = blockThirdPartyCookies
+        _desktopSiteDefault.value = desktopSiteDefault
+        _desktopEnabledHosts.value = mergedDeskOn
+        _desktopDisabledHosts.value = mergedDeskOff
+        _shieldDisabledHosts.value = mergedShields
+        val hib = TabHibernationTimeout.fromKey(tabHibernationTimeoutKey)
+        val preload = PreloadPagesMode.fromKey(preloadPagesModeKey)
+        val sb = SafeBrowsingMode.fromKey(safeBrowsingModeKey)
+        _tabHibernationTimeout.value = hib
+        _preloadPagesMode.value = preload
+        _safeBrowsingMode.value = sb
+
+        prefs?.edit()
+            ?.putBoolean(KEY_AD_BLOCK, adBlockEnabled)
+            ?.putBoolean(KEY_BLOCK_3P_COOKIES, blockThirdPartyCookies)
+            ?.putBoolean(KEY_DESKTOP_DEFAULT, desktopSiteDefault)
+            ?.putStringSet(KEY_DESKTOP_ENABLED_HOSTS, mergedDeskOn)
+            ?.putStringSet(KEY_DESKTOP_DISABLED_HOSTS, mergedDeskOff)
+            ?.putStringSet(KEY_SHIELD_DISABLED_HOSTS, mergedShields)
+            ?.putString(KEY_TAB_HIBERNATION_TIMEOUT, hib.key)
+            ?.putString(KEY_PRELOAD_PAGES_MODE, preload.key)
+            ?.putString(KEY_SAFE_BROWSING_MODE, sb.key)
+            ?.apply()
+
+        SoodohEngine.syncAdBlockExceptions(mergedShields)
+        SoodohEngine.applyPreloadingPrefs()
+        SoodohEngine.applySafeBrowsingPrefs()
+    }
 }

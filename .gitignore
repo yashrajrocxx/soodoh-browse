@@ -3,7 +3,11 @@
 .kotlin/
 build/
 app/build/
+baseline-profile/build/
 local.properties
+keystore.properties
+*.jks
+*.keystore
 *.iml
 *.apk
 *.aab

@@ -1,6 +1,8 @@
 package com.soodoh.browse.ui.components.soodoh
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -41,37 +43,48 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.soodoh.browse.BuildConfig
+import com.soodoh.browse.engine.BackupExtensionMeta
+import com.soodoh.browse.engine.BackupPreview
+import com.soodoh.browse.engine.ExtensionsManager
 import com.soodoh.browse.engine.PreloadPagesMode
+import com.soodoh.browse.engine.RestoreMode
 import com.soodoh.browse.engine.SafeBrowsingMode
+import com.soodoh.browse.engine.SoodohBackupManager
 import com.soodoh.browse.engine.SoodohEngine
 import com.soodoh.browse.engine.TabHibernationTimeout
 import com.soodoh.browse.state.AutoArchivePolicy
 import com.soodoh.browse.state.BrowserSettings
+import com.soodoh.browse.state.BrowserStore
 import com.soodoh.browse.state.HomepageWallpaper
 import com.soodoh.browse.state.SearchEngine
 import com.soodoh.browse.state.SpeedDialLayout
@@ -83,7 +96,10 @@ import com.soodoh.browse.ui.theme.Soodoh
 import com.soodoh.browse.ui.theme.SoodohMetrics
 import com.soodoh.browse.ui.theme.SoodohType
 import com.soodoh.browse.ui.theme.ThemePreference
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 private enum class SettingsPage(val title: String) {
@@ -104,6 +120,7 @@ private enum class SettingsPage(val title: String) {
 @Composable
 fun SettingsDialog(
     visible: Boolean,
+    store: BrowserStore,
     settings: BrowserSettings,
     archivedCount: Int,
     hibernationTimeout: TabHibernationTimeout,
@@ -343,7 +360,7 @@ fun SettingsDialog(
                                     SettingsNavRow(
                                         icon = PixelIcons.Trash,
                                         title = "Data & storage",
-                                        subtitle = "History, cookies, cache & favicons",
+                                        subtitle = "Backup, restore & browsing data",
                                         onClick = { activePage = SettingsPage.STORAGE },
                                         testTag = "settings_nav_storage",
                                     )
@@ -351,7 +368,7 @@ fun SettingsDialog(
                                     SettingsNavRow(
                                         icon = PixelIcons.Zap,
                                         title = "About Soodoh",
-                                        subtitle = "Chromium ${diag.chromiumVersion.substringBefore('.')} · Cefrium ${diag.cefriumVersion}",
+                                        subtitle = "Chromium ${diag.chromiumVersion.substringBefore('.')} · Cefrium",
                                         trailingValue = "v${BuildConfig.VERSION_NAME}",
                                         onClick = onOpenAbout,
                                         testTag = "settings_nav_about",
@@ -705,6 +722,10 @@ fun SettingsDialog(
                         }
 
                         SettingsPage.STORAGE -> {
+                            SettingsSection("Encrypted backup") {
+                                EncryptedBackupSection(store = store)
+                            }
+
                             SettingsSection("Browsing data") {
                                 GroupedSettingsCard {
                                     AnimatedContent(
@@ -816,6 +837,325 @@ fun SettingsDialog(
 
                     Spacer(Modifier.height(20.dp))
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EncryptedBackupSection(store: BrowserStore) {
+    val colors = Soodoh.colors
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var mode by remember { mutableStateOf("idle") }
+    var passphrase by remember { mutableStateOf("") }
+    var pendingRestoreUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    var preview by remember { mutableStateOf<BackupPreview?>(null) }
+    var restoreMode by remember { mutableStateOf(RestoreMode.MERGE) }
+    var busy by remember { mutableStateOf(false) }
+    var statusMsg by remember { mutableStateOf<String?>(null) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var missingExtsToInstall by remember { mutableStateOf<List<BackupExtensionMeta>>(emptyList()) }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val passChars = passphrase.toCharArray()
+        passphrase = ""
+        busy = true
+        errorMsg = null
+        statusMsg = null
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                SoodohBackupManager.exportToUri(context, store, uri, passChars)
+            }
+            busy = false
+            result.onSuccess { bytes ->
+                mode = "idle"
+                val kb = (bytes / 1024).coerceAtLeast(1)
+                statusMsg = "Encrypted backup saved ($kb KB)"
+            }.onFailure { err ->
+                errorMsg = err.message ?: "Export failed."
+            }
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        pendingRestoreUri = uri
+        passphrase = ""
+        errorMsg = null
+        statusMsg = null
+        preview = null
+        mode = "restore_pass"
+    }
+
+    GroupedSettingsCard {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            BasicText(
+                text = "Local-only AES-256-GCM .soodohbackup of Speed Dial, bookmarks, settings, custom adblock lists, Shields allowlist, and extension metadata. Passphrases are never stored.",
+                style = SoodohType.Caption.copy(color = colors.textMuted),
+            )
+
+            when (mode) {
+                "idle" -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        TactileLabelButton(
+                            label = "Export backup",
+                            variant = TactileButtonVariant.Soft,
+                            size = TactileButtonSize.Compact,
+                            onClick = {
+                                passphrase = ""
+                                errorMsg = null
+                                statusMsg = null
+                                mode = "export_pass"
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("settings_backup_export"),
+                        )
+                        TactileLabelButton(
+                            label = "Restore",
+                            variant = TactileButtonVariant.Soft,
+                            size = TactileButtonSize.Compact,
+                            onClick = {
+                                errorMsg = null
+                                statusMsg = null
+                                importLauncher.launch(arrayOf("*/*"))
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("settings_backup_restore"),
+                        )
+                    }
+                }
+
+                "export_pass" -> {
+                    val inputShape = remember { RoundedCornerShape(10.dp) }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(inputShape)
+                            .background(colors.bgInput)
+                            .border(SoodohMetrics.Hairline, colors.borderDefault, inputShape)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                    ) {
+                        if (passphrase.isEmpty()) {
+                            BasicText(
+                                text = "Choose a backup passphrase (min 4 chars)",
+                                style = SoodohType.Body.copy(color = colors.textHint),
+                            )
+                        }
+                        BasicTextField(
+                            value = passphrase,
+                            onValueChange = { passphrase = it },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            textStyle = SoodohType.Body.copy(color = colors.textDefault),
+                            cursorBrush = SolidColor(colors.brand500),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        TactileLabelButton(
+                            label = "Cancel",
+                            variant = TactileButtonVariant.Soft,
+                            size = TactileButtonSize.Compact,
+                            onClick = {
+                                passphrase = ""
+                                mode = "idle"
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        TactileLabelButton(
+                            label = if (busy) "Encrypting…" else "Save file",
+                            variant = TactileButtonVariant.Accent,
+                            size = TactileButtonSize.Compact,
+                            onClick = {
+                                if (passphrase.length < 4) {
+                                    errorMsg = "Use at least 4 characters."
+                                } else {
+                                    errorMsg = null
+                                    exportLauncher.launch(SoodohBackupManager.defaultBackupFileName())
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+
+                "restore_pass" -> {
+                    val inputShape = remember { RoundedCornerShape(10.dp) }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(inputShape)
+                            .background(colors.bgInput)
+                            .border(SoodohMetrics.Hairline, colors.borderDefault, inputShape)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                    ) {
+                        if (passphrase.isEmpty()) {
+                            BasicText(
+                                text = "Enter backup passphrase to decrypt",
+                                style = SoodohType.Body.copy(color = colors.textHint),
+                            )
+                        }
+                        BasicTextField(
+                            value = passphrase,
+                            onValueChange = { passphrase = it },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            textStyle = SoodohType.Body.copy(color = colors.textDefault),
+                            cursorBrush = SolidColor(colors.brand500),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        TactileLabelButton(
+                            label = "Cancel",
+                            variant = TactileButtonVariant.Soft,
+                            size = TactileButtonSize.Compact,
+                            onClick = {
+                                passphrase = ""
+                                pendingRestoreUri = null
+                                mode = "idle"
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        TactileLabelButton(
+                            label = if (busy) "Decrypting…" else "Inspect",
+                            variant = TactileButtonVariant.Accent,
+                            size = TactileButtonSize.Compact,
+                            onClick = {
+                                val uri = pendingRestoreUri ?: return@TactileLabelButton
+                                val passChars = passphrase.toCharArray()
+                                passphrase = ""
+                                busy = true
+                                errorMsg = null
+                                scope.launch {
+                                    val res = withContext(Dispatchers.IO) {
+                                        SoodohBackupManager.inspectFromUri(context, uri, passChars)
+                                    }
+                                    busy = false
+                                    res.onSuccess { p ->
+                                        preview = p
+                                        mode = "restore_preview"
+                                    }.onFailure { err ->
+                                        errorMsg = err.message ?: "Could not decrypt backup."
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+
+                "restore_preview" -> {
+                    val p = preview
+                    if (p != null) {
+                        BasicText(
+                            text = "Verified backup (v${p.payload.appVersion}): ${p.speedDialCount} shortcuts across ${p.folderCount} folders · ${p.bookmarkCount} bookmarks · ${p.customFilterCount} custom filters · ${p.shieldAllowlistCount} Shields exceptions · ${p.extensionCount} extensions.",
+                            style = SoodohType.Caption.copy(color = colors.textDefault),
+                        )
+                        SlidingSegmentedControl(
+                            options = listOf("Merge", "Replace"),
+                            selectedIndex = if (restoreMode == RestoreMode.MERGE) 0 else 1,
+                            tagPrefix = "backup_restore_mode",
+                            onSelect = { idx ->
+                                restoreMode = if (idx == 0) RestoreMode.MERGE else RestoreMode.REPLACE
+                            },
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            TactileLabelButton(
+                                label = "Cancel",
+                                variant = TactileButtonVariant.Soft,
+                                size = TactileButtonSize.Compact,
+                                onClick = {
+                                    preview = null
+                                    pendingRestoreUri = null
+                                    mode = "idle"
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            TactileLabelButton(
+                                label = if (busy) "Restoring…" else "Apply restore",
+                                variant = TactileButtonVariant.Accent,
+                                size = TactileButtonSize.Compact,
+                                onClick = {
+                                    busy = true
+                                    errorMsg = null
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) {
+                                            SoodohBackupManager.applyBackup(context, store, p.payload, restoreMode)
+                                        }
+                                        busy = false
+                                        res.onSuccess { summary ->
+                                            preview = null
+                                            pendingRestoreUri = null
+                                            mode = "idle"
+                                            missingExtsToInstall = summary.missingCwsExtensions
+                                            statusMsg = "Restored ${summary.speedDialCount} shortcuts & ${summary.bookmarkCount} bookmarks."
+                                        }.onFailure { err ->
+                                            errorMsg = err.message ?: "Restore failed (rolled back)."
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (statusMsg != null) {
+                BasicText(
+                    text = statusMsg!!,
+                    style = SoodohType.Caption.copy(color = colors.brand500, fontWeight = FontWeight.Medium),
+                )
+            }
+            if (errorMsg != null) {
+                BasicText(
+                    text = errorMsg!!,
+                    style = SoodohType.Caption.copy(color = colors.danger, fontWeight = FontWeight.Medium),
+                )
+            }
+            if (missingExtsToInstall.isNotEmpty()) {
+                TactileLabelButton(
+                    label = "Reinstall ${missingExtsToInstall.size} saved extension(s)",
+                    variant = TactileButtonVariant.Soft,
+                    size = TactileButtonSize.Compact,
+                    onClick = {
+                        val toInstall = missingExtsToInstall
+                        missingExtsToInstall = emptyList()
+                        toInstall.forEach { ext ->
+                            val cwsId = ext.sourceCwsId ?: return@forEach
+                            ExtensionsManager.installFromChromeWebStore(context, cwsId)
+                        }
+                        statusMsg = "Downloading ${toInstall.size} extension(s) from Chrome Web Store…"
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
     }
