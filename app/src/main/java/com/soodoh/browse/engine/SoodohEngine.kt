@@ -12,6 +12,7 @@ import com.cefrium.Cefrium
 import com.cefrium.CefriumBrowser
 import com.cefrium.CefriumProfile
 import com.cefrium.CefriumRequestChange
+import androidx.compose.runtime.Immutable
 import com.cefrium.CefriumResourceInterceptor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -19,6 +20,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
 import java.lang.ref.WeakReference
@@ -26,6 +28,7 @@ import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
+@Immutable
 sealed interface PrefApplyState {
     data object WaitingForProfile : PrefApplyState
     data object AppliesOnFirstTab : PrefApplyState
@@ -33,6 +36,7 @@ sealed interface PrefApplyState {
     data class Failed(val reason: String) : PrefApplyState
 }
 
+@Immutable
 data class EngineDiagnostics(
     val cefriumVersion: String,
     val chromiumVersion: String,
@@ -158,9 +162,9 @@ object SoodohEngine {
     fun isSafeBrowsingSupported(): Boolean? = _prefStatus["safebrowsing.enabled"]
 
     private fun updatePrefState(key: String, state: PrefApplyState) {
-        val current = _prefStates.value
-        if (current[key] == state) return
-        _prefStates.value = current + (key to state)
+        _prefStates.update { current ->
+            if (current[key] == state) current else current + (key to state)
+        }
     }
 
     /** Ensures profile-level Chromium prefs are applied before the first navigation or preconnect. */

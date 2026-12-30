@@ -353,9 +353,8 @@ fun ShimmerWallpaper(
     isActive: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val reducedMotion = remember(context) { isReducedMotion(context) }
+    val reducedMotion = Soodoh.reducedMotion
     val baseColor = if (isDark) ShimmerSpec.darkStart else ShimmerSpec.lightStart
 
     var isResumed by remember(lifecycleOwner) {

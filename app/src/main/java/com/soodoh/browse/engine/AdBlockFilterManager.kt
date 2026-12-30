@@ -2,6 +2,7 @@ package com.soodoh.browse.engine
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.compose.runtime.Immutable
 import com.cefrium.CefriumBrowser
 import com.cefrium.CefriumRequestChange
 import com.cefrium.CefriumResourceType
@@ -9,6 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -20,6 +22,7 @@ import java.util.LinkedHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
+@Immutable
 data class AdBlockFilterList(
     val id: String,
     val title: String,
@@ -39,6 +42,7 @@ data class CosmeticPayload(
     val injectedScript: String,
 )
 
+@Immutable
 data class AdBlockStatus(
     val engineVersion: String = "0.14.0",
     val nativeLoaded: Boolean = false,
@@ -202,10 +206,12 @@ object AdBlockFilterManager : SoodohAdBlocker {
             val dat = compiledDatFile(ctx)
             val loadedFromDat = dat.isFile && RustAdBlockNative.loadFromFile(dat.absolutePath)
             if (loadedFromDat) {
-                _status.value = _status.value.copy(
-                    isReady = true,
-                    statusText = "Active · ${formatRules(totalRules)} rules",
-                )
+                _status.update {
+                    it.copy(
+                        isReady = true,
+                        statusText = "Active · ${formatRules(totalRules)} rules",
+                    )
+                }
             } else {
                 // Compile bundled baseline rules immediately so blocking works offline on first launch.
                 val baseline = readBaselineAssets(ctx)
@@ -213,11 +219,13 @@ object AdBlockFilterManager : SoodohAdBlocker {
                 val combined = if (custom.isNotBlank()) "$baseline\n$custom" else baseline
                 if (RustAdBlockNative.installFromText(combined)) {
                     val baseRules = countRules(combined)
-                    _status.value = _status.value.copy(
-                        isReady = true,
-                        totalRules = baseRules,
-                        statusText = "Baseline active · syncing lists…",
-                    )
+                    _status.update {
+                        it.copy(
+                            isReady = true,
+                            totalRules = baseRules,
+                            statusText = "Baseline active · syncing lists…",
+                        )
+                    }
                 }
             }
 
@@ -231,6 +239,41 @@ object AdBlockFilterManager : SoodohAdBlocker {
         }
     }
 
+    /**
+     * Never block, rewrite, or inject cosmetic scripts into anti-bot / CAPTCHA verification
+     * infrastructure (Cloudflare Turnstile/Managed Challenge, hCaptcha, reCAPTCHA, Arkose, DataDome)
+     * so human-verification checks can complete cleanly across normal, private, and Custom Tabs.
+     */
+    private fun isChallengeInfrastructure(url: String, sourceUrl: String = ""): Boolean {
+        val u = url.lowercase()
+        if (u.contains("/cdn-cgi/challenge-platform/") ||
+            u.contains("/cdn-cgi/bm/") ||
+            u.contains("challenges.cloudflare.com") ||
+            u.contains("hcaptcha.com") ||
+            u.contains("recaptcha.net") ||
+            u.contains("google.com/recaptcha") ||
+            u.contains("gstatic.com/recaptcha") ||
+            u.contains("arkoselabs.com") ||
+            u.contains("funcaptcha.com") ||
+            u.contains("captcha-delivery.com")
+        ) {
+            return true
+        }
+        if (sourceUrl.isNotEmpty()) {
+            val s = sourceUrl.lowercase()
+            if (s.contains("challenges.cloudflare.com") ||
+                s.contains("/cdn-cgi/challenge-platform/") ||
+                s.contains("hcaptcha.com") ||
+                s.contains("recaptcha.net") ||
+                s.contains("arkoselabs.com") ||
+                s.contains("captcha-delivery.com")
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
     override fun shouldBlock(request: CefriumBrowser.ResourceRequest): Boolean {
         // NOTE: In Cefrium, `request.isMainFrame` is true for EVERY subresource initiated by
         // the top-level frame (scripts, images, XHR, etc.). Only skip actual document navigations.
@@ -240,6 +283,8 @@ object AdBlockFilterManager : SoodohAdBlocker {
         if (url.isEmpty() || url.startsWith("data:") || url.startsWith("blob:") || url.startsWith("about:")) {
             return false
         }
+        val sourceUrl = request.documentUrl.ifEmpty { request.topLevelUrl }
+        if (isChallengeInfrastructure(url, sourceUrl)) return false
 
         if (!RustAdBlockNative.isReady()) {
             val blocked = AdTrackerBlocklist.isBlockedUrl(url)
@@ -247,7 +292,6 @@ object AdBlockFilterManager : SoodohAdBlocker {
             return blocked
         }
 
-        val sourceUrl = request.documentUrl.ifEmpty { request.topLevelUrl }
         if (SoodohPreferences.isShieldDisabledForHost(sourceUrl)) return false
         val reqType = mapResourceType(type)
         val decision = RustAdBlockNative.checkNetwork(
@@ -309,6 +353,7 @@ object AdBlockFilterManager : SoodohAdBlocker {
         }
 
         val sourceUrl = request.documentUrl.ifEmpty { request.topLevelUrl }
+        if (isChallengeInfrastructure(url, sourceUrl)) return null
         if (SoodohPreferences.isShieldDisabledForHost(sourceUrl)) return null
         val reqType = mapResourceType(type)
         val decision = RustAdBlockNative.checkNetwork(
@@ -346,6 +391,7 @@ object AdBlockFilterManager : SoodohAdBlocker {
     fun buildCosmeticScript(url: String): String? {
         if (!SoodohPreferences.adBlockEnabled.value || !_cosmeticEnabled.value) return null
         if (!url.startsWith("http://") && !url.startsWith("https://")) return null
+        if (isChallengeInfrastructure(url)) return null
         if (!RustAdBlockNative.isReady()) return null
 
         val host = extractCleanHost(url)
@@ -564,10 +610,12 @@ object AdBlockFilterManager : SoodohAdBlocker {
         if (!RustAdBlockNative.isLibraryLoaded) return
         if (!updateInFlight.compareAndSet(false, true)) return
 
-        _status.value = _status.value.copy(
-            isUpdating = true,
-            statusText = if (forceDownload) "Updating filter lists…" else "Syncing filter lists…",
-        )
+        _status.update {
+            it.copy(
+                isUpdating = true,
+                statusText = if (forceDownload) "Updating filter lists…" else "Syncing filter lists…",
+            )
+        }
 
         SoodohEngine.ioScope.launch(Dispatchers.IO) {
             try {
@@ -611,7 +659,7 @@ object AdBlockFilterManager : SoodohAdBlocker {
     private fun recompileEnabledListsAsync() {
         val ctx = appContext ?: return
         if (!RustAdBlockNative.isLibraryLoaded) return
-        _status.value = _status.value.copy(isUpdating = true, statusText = "Rebuilding filter engine…")
+        _status.update { it.copy(isUpdating = true, statusText = "Rebuilding filter engine…") }
         SoodohEngine.ioScope.launch(Dispatchers.IO) {
             compileNow(ctx, _lists.value)
         }
@@ -654,19 +702,23 @@ object AdBlockFilterManager : SoodohAdBlocker {
                 ?.putInt(KEY_COMPILED_SIZE, bytes)
                 ?.putInt(KEY_TOTAL_RULES, totalRules)
                 ?.apply()
-            _status.value = _status.value.copy(
-                isReady = true,
-                isUpdating = false,
-                totalRules = totalRules,
-                compiledSizeBytes = bytes,
-                lastUpdatedMs = now,
-                statusText = "Active · ${formatRules(totalRules)} rules",
-            )
+            _status.update {
+                it.copy(
+                    isReady = true,
+                    isUpdating = false,
+                    totalRules = totalRules,
+                    compiledSizeBytes = bytes,
+                    lastUpdatedMs = now,
+                    statusText = "Active · ${formatRules(totalRules)} rules",
+                )
+            }
         } else {
-            _status.value = _status.value.copy(
-                isUpdating = false,
-                statusText = "Compile warning ($bytes)",
-            )
+            _status.update {
+                it.copy(
+                    isUpdating = false,
+                    statusText = "Compile warning ($bytes)",
+                )
+            }
         }
     }
 

@@ -129,7 +129,7 @@ fun SoodohSidebar(
                 contentPadding = PaddingValues(vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                items(tabs, key = { it.id }) { tab ->
+                items(tabs, key = { it.id }, contentType = { "sidebar_tab" }) { tab ->
                     SidebarTabItem(
                         tab = tab,
                         isActive = tab.id == activeTabId,

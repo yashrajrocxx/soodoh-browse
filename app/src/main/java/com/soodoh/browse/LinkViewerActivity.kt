@@ -19,20 +19,27 @@ import androidx.activity.enableEdgeToEdge
 import androidx.browser.customtabs.CustomTabsCallback
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.browser.customtabs.CustomTabsSessionToken
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -47,6 +54,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -57,14 +65,23 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -87,12 +104,9 @@ import com.soodoh.browse.engine.SoodohPreferences
 import com.soodoh.browse.engine.SoodohTabDelegate
 import com.soodoh.browse.engine.SoodohTabSession
 import com.soodoh.browse.engine.extractCleanHost
-import com.soodoh.browse.engine.formatDownloadSpeed
 import com.soodoh.browse.engine.stripTrackingParams
 import com.soodoh.browse.ui.components.ContextMenuSheet
 import com.soodoh.browse.ui.components.JsDialogModal
-import com.soodoh.browse.ui.components.soodoh.DownloadFlyIntoBarEffect
-import com.soodoh.browse.ui.components.soodoh.DownloadProgressRingIcon
 import com.soodoh.browse.ui.components.PendingContextMenuUi
 import com.soodoh.browse.ui.components.PendingJsDialogUi
 import com.soodoh.browse.ui.components.PendingPermissionUi
@@ -101,11 +115,12 @@ import com.soodoh.browse.ui.components.PermissionRequestDialog
 import com.soodoh.browse.ui.components.SiteFavicon
 import com.soodoh.browse.ui.components.SoodohIcon
 import com.soodoh.browse.ui.components.SslErrorDialog
+import com.soodoh.browse.ui.components.soodoh.DownloadFlyIntoBarEffect
+import com.soodoh.browse.ui.components.soodoh.DownloadProgressRingIcon
 import com.soodoh.browse.ui.components.soodoh.SoodohDropdownDivider
+import com.soodoh.browse.ui.components.soodoh.SoodohDropdownHeader
 import com.soodoh.browse.ui.components.soodoh.SoodohDropdownItem
 import com.soodoh.browse.ui.components.soodoh.SoodohDropdownMenu
-import com.soodoh.browse.ui.components.soodoh.TactileButtonVariant
-import com.soodoh.browse.ui.components.soodoh.TactileIconButton
 import com.soodoh.browse.ui.icons.PixelIcons
 import com.soodoh.browse.ui.motion.SoodohMotion
 import com.soodoh.browse.ui.theme.Soodoh
@@ -448,6 +463,9 @@ private fun CustomTabRoot(
 ) {
     val tabState by session.state.collectAsStateWithLifecycle()
     val managedDownloads by SoodohDownloadManager.downloads.collectAsStateWithLifecycle()
+    val globalAdBlockEnabled by SoodohPreferences.adBlockEnabled.collectAsStateWithLifecycle()
+    val shieldDisabledHosts by SoodohPreferences.shieldDisabledHosts.collectAsStateWithLifecycle()
+
     val activeDownloads = remember(managedDownloads) { managedDownloads.filter { it.isActive } }
     val hasActiveDownload = activeDownloads.isNotEmpty()
     val aggregateDlProgress = remember(activeDownloads) {
@@ -474,15 +492,19 @@ private fun CustomTabRoot(
             dlCompleteFlash = false
         }
     }
+
     val colors = Soodoh.colors
     val context = LocalContext.current
     val density = LocalDensity.current
+    val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-    val cornerRadiusPx = with(density) { 18.dp.toPx() }
+    val view = LocalView.current
+
     var menuOpen by remember { mutableStateOf(false) }
     var pullProgress by remember { mutableFloatStateOf(0f) }
     var pullArmed by remember { mutableStateOf(false) }
     var pullRefreshing by remember { mutableStateOf(false) }
+    var toastMessage by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(pullRefreshing) {
         if (pullRefreshing) {
@@ -490,10 +512,22 @@ private fun CustomTabRoot(
             pullRefreshing = false
         }
     }
+    LaunchedEffect(toastMessage) {
+        if (toastMessage != null) {
+            delay(1800L)
+            toastMessage = null
+        }
+    }
+
+    val host = remember(tabState.url) { extractCleanHost(tabState.url).ifBlank { "Link" } }
+    val isSecure = remember(tabState.url) { tabState.url.startsWith("https://") }
+    val shieldsActiveForSite = remember(globalAdBlockEnabled, shieldDisabledHosts, tabState.url) {
+        globalAdBlockEnabled && !SoodohPreferences.isShieldDisabledForHost(tabState.url)
+    }
 
     val effectiveBarArgb = hostToolbarColor ?: themeColorArgb
-    val targetBarBg = remember(effectiveBarArgb, colors.bgSidebar) {
-        if (effectiveBarArgb != null) Color(effectiveBarArgb).copy(alpha = 1f) else colors.bgSidebar
+    val targetBarBg = remember(effectiveBarArgb, colors.bgCard) {
+        if (effectiveBarArgb != null) Color(effectiveBarArgb).copy(alpha = 1f) else colors.bgCard
     }
     val barBg by animateColorAsState(
         targetValue = targetBarBg,
@@ -502,21 +536,46 @@ private fun CustomTabRoot(
     )
     val darkBar = remember(targetBarBg) { targetBarBg.luminance() < 0.45f }
     val barInk = if (darkBar) Color(0xFFF5F5F4) else Color(0xFF141413)
-    val barMuted = barInk.copy(alpha = 0.68f)
+    val barMuted = barInk.copy(alpha = 0.64f)
+
     val targetNavBg = remember(hostNavBarColor, colors.bgSubtle) {
         if (hostNavBarColor != null) Color(hostNavBarColor).copy(alpha = 1f) else colors.bgSubtle
     }
     val darkNavBar = remember(targetNavBg) { targetNavBg.luminance() < 0.45f }
 
-    val view = LocalView.current
-
-    val host = remember(tabState.url) { extractCleanHost(tabState.url).ifBlank { "Link" } }
-    val isSecure = tabState.url.startsWith("https://")
-    val animProgress by animateFloatAsState(
-        targetValue = if (tabState.isLoading) (tabState.progress / 100f).coerceIn(0.06f, 0.98f) else 0f,
-        animationSpec = SoodohMotion.snappySpring(),
-        label = "ct_progress",
-    )
+    val copyCleanLink = remember(context, tabState.url) {
+        {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("Clean URL", stripTrackingParams(tabState.url)))
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            toastMessage = "Clean link copied"
+        }
+    }
+    val shareCleanLink = remember(context, tabState.url, tabState.title) {
+        {
+            val share = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, tabState.title)
+                putExtra(Intent.EXTRA_TEXT, stripTrackingParams(tabState.url))
+            }
+            runCatching {
+                val chooser = Intent.createChooser(share, "Share link")
+                if (context !is android.app.Activity) {
+                    chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(chooser)
+            }
+            Unit
+        }
+    }
+    val toggleShields = remember(context, tabState.url, session) {
+        {
+            val disabledNow = SoodohPreferences.toggleShieldForHost(context, tabState.url)
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            toastMessage = if (disabledNow) "Shields paused for $host" else "Shields active for $host"
+            session.reload()
+        }
+    }
 
     BackHandler {
         when {
@@ -533,9 +592,15 @@ private fun CustomTabRoot(
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val fullHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
         val isPartialMode = partialInitialHeightPx > 0 && partialInitialHeightPx < fullHeightPx * 0.96f
-        val minSheetPx = if (isPartialMode) partialInitialHeightPx.toFloat().coerceIn(fullHeightPx * 0.35f, fullHeightPx * 0.9f) else fullHeightPx
+        val minSheetPx = if (isPartialMode) {
+            partialInitialHeightPx.toFloat().coerceIn(fullHeightPx * 0.35f, fullHeightPx * 0.9f)
+        } else {
+            fullHeightPx
+        }
 
-        val sheetHeightAnim = remember(isPartialMode, minSheetPx) { Animatable(if (isPartialMode) minSheetPx else fullHeightPx) }
+        val sheetHeightAnim = remember(isPartialMode, minSheetPx) {
+            Animatable(if (isPartialMode) minSheetPx else fullHeightPx)
+        }
         var isDraggingSheet by remember { mutableStateOf(false) }
         var rawSheetHeight by remember { mutableFloatStateOf(if (isPartialMode) minSheetPx else fullHeightPx) }
         val activeHeightPx = if (isDraggingSheet) rawSheetHeight else sheetHeightAnim.value
@@ -546,6 +611,7 @@ private fun CustomTabRoot(
         }
         val activeHeightDp = with(density) { activeHeightPx.toDp() }
         val isFullSurface = !isPartialMode || expandedFraction > 0.96f
+
         if (!view.isInEditMode) {
             LaunchedEffect(darkBar, darkNavBar, isFullSurface, hostNavBarColor) {
                 val window = (view.context as? android.app.Activity)?.window ?: return@LaunchedEffect
@@ -560,10 +626,13 @@ private fun CustomTabRoot(
                 }
             }
         }
-        val sheetShape = if (isPartialMode && expandedFraction < 0.98f) {
-            RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
-        } else {
-            RoundedCornerShape(0.dp)
+
+        val sheetShape = remember(isPartialMode, expandedFraction < 0.98f) {
+            if (isPartialMode && expandedFraction < 0.98f) {
+                RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+            } else {
+                RoundedCornerShape(0.dp)
+            }
         }
 
         // Translucent backdrop lets the calling app stay visible behind partial Custom Tabs.
@@ -571,7 +640,7 @@ private fun CustomTabRoot(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.28f + expandedFraction * 0.14f))
+                    .background(Color.Black.copy(alpha = 0.30f + expandedFraction * 0.16f))
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -586,249 +655,91 @@ private fun CustomTabRoot(
                 .fillMaxWidth()
                 .then(if (isPartialMode) Modifier.height(activeHeightDp) else Modifier.fillMaxSize())
                 .clip(sheetShape)
-                .background(barBg),
+                .background(barBg)
+                .then(if (!tabState.isFullscreen) Modifier.navigationBarsPadding() else Modifier),
         ) {
-            // Optional draggable handle for Partial Custom Tabs
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(if (!isPartialMode || expandedFraction > 0.96f) Modifier.statusBarsPadding() else Modifier)
-                    .then(
-                        if (isPartialMode && partialResizable) {
-                            Modifier.pointerInput(minSheetPx, fullHeightPx) {
-                                detectVerticalDragGestures(
-                                    onDragStart = {
-                                        isDraggingSheet = true
-                                        rawSheetHeight = sheetHeightAnim.value
-                                    },
-                                    onDragEnd = {
-                                        val h = rawSheetHeight
-                                        isDraggingSheet = false
-                                        when {
-                                            h < minSheetPx * 0.62f -> onClose()
-                                            h > (minSheetPx + fullHeightPx) * 0.5f -> scope.launch {
-                                                sheetHeightAnim.snapTo(h)
-                                                sheetHeightAnim.animateTo(fullHeightPx, SoodohMotion.smoothSpring())
-                                            }
-                                            else -> scope.launch {
-                                                sheetHeightAnim.snapTo(h)
-                                                sheetHeightAnim.animateTo(minSheetPx, SoodohMotion.smoothSpring())
-                                            }
+            if (!tabState.isFullscreen) {
+                CustomTabTopBar(
+                    host = host,
+                    title = tabState.title,
+                    isSecure = isSecure,
+                    showTitle = showTitle,
+                    isPartialMode = isPartialMode,
+                    partialResizable = partialResizable,
+                    isFullSurface = isFullSurface,
+                    barInk = barInk,
+                    barMuted = barMuted,
+                    isLoading = tabState.isLoading,
+                    progress = tabState.progress,
+                    canGoForward = tabState.canGoForward,
+                    desktopMode = tabState.desktopMode,
+                    shieldsActive = shieldsActiveForSite,
+                    hasActiveDownload = hasActiveDownload,
+                    dlCompleteFlash = dlCompleteFlash,
+                    aggregateDlProgress = aggregateDlProgress,
+                    menuOpen = menuOpen,
+                    onMenuOpenChange = { menuOpen = it },
+                    onClose = onClose,
+                    onCopyLink = copyCleanLink,
+                    onShare = shareCleanLink,
+                    onForward = { session.goForward() },
+                    onReloadOrStop = { if (tabState.isLoading) session.stopLoading() else session.reload() },
+                    onToggleShields = toggleShields,
+                    onToggleDesktopMode = {
+                        val next = !tabState.desktopMode
+                        SoodohPreferences.setDesktopModeForSite(context, tabState.url, next)
+                        session.applyDesktopMode(next, reload = true)
+                    },
+                    onOpenDownloads = onOpenDownloads,
+                    onOpenInBrowser = { onOpenInBrowser(tabState.url) },
+                    dragModifier = if (isPartialMode && partialResizable) {
+                        Modifier.pointerInput(minSheetPx, fullHeightPx) {
+                            detectVerticalDragGestures(
+                                onDragStart = {
+                                    isDraggingSheet = true
+                                    rawSheetHeight = sheetHeightAnim.value
+                                },
+                                onDragEnd = {
+                                    val h = rawSheetHeight
+                                    isDraggingSheet = false
+                                    when {
+                                        h < minSheetPx * 0.62f -> onClose()
+                                        h > (minSheetPx + fullHeightPx) * 0.5f -> scope.launch {
+                                            sheetHeightAnim.snapTo(h)
+                                            sheetHeightAnim.animateTo(fullHeightPx, SoodohMotion.smoothSpring())
                                         }
-                                    },
-                                    onDragCancel = {
-                                        val h = rawSheetHeight
-                                        isDraggingSheet = false
-                                        scope.launch {
+                                        else -> scope.launch {
                                             sheetHeightAnim.snapTo(h)
                                             sheetHeightAnim.animateTo(minSheetPx, SoodohMotion.smoothSpring())
                                         }
-                                    },
-                                    onVerticalDrag = { change, amount ->
-                                        change.consume()
-                                        rawSheetHeight = (rawSheetHeight - amount).coerceIn(minSheetPx * 0.35f, fullHeightPx)
-                                    },
-                                )
-                            }
-                        } else {
-                            Modifier
-                        },
-                    ),
-            ) {
-                if (isPartialMode) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 8.dp, bottom = 2.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .width(36.dp)
-                                .height(4.dp)
-                                .clip(CircleShape)
-                                .background(barInk.copy(alpha = 0.24f)),
-                        )
-                    }
-                }
-
-                // Compact Custom Tab toolbar
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 6.dp)
-                        .height(44.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    TactileIconButton(
-                        icon = PixelIcons.Close,
-                        contentDescription = "Close",
-                        variant = TactileButtonVariant.Soft,
-                        onClick = onClose,
-                        iconSize = 15.dp,
-                        visualSize = 34.dp,
-                    )
-
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(horizontal = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        SiteFavicon(domainOrUrl = host, size = 18.dp, cornerRadius = 4.dp)
-                        Column(modifier = Modifier.weight(1f)) {
-                            if (showTitle) {
-                                BasicText(
-                                    text = tabState.title.ifBlank { host },
-                                    style = SoodohType.Label.copy(
-                                        color = barInk,
-                                        fontSize = 13.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    ),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                if (isSecure) {
-                                    SoodohIcon(
-                                        imageVector = PixelIcons.Lock,
-                                        contentDescription = null,
-                                        tint = barMuted,
-                                        modifier = Modifier.size(10.dp),
-                                    )
-                                }
-                                BasicText(
-                                    text = host,
-                                    style = SoodohType.Caption.copy(color = if (showTitle) barMuted else barInk),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-
-                    if (hasActiveDownload || dlCompleteFlash) {
-                        DownloadProgressRingIcon(
-                            progress = aggregateDlProgress,
-                            isComplete = dlCompleteFlash && !hasActiveDownload,
-                            onClick = onOpenDownloads,
-                        )
-                    }
-
-                    TactileIconButton(
-                        icon = PixelIcons.ExternalLink,
-                        contentDescription = "Open in soodoh-browse",
-                        variant = TactileButtonVariant.Soft,
-                        onClick = { onOpenInBrowser(tabState.url) },
-                        iconSize = 15.dp,
-                        visualSize = 34.dp,
-                    )
-
-                    Box {
-                        TactileIconButton(
-                            icon = PixelIcons.MoreVertical,
-                            contentDescription = "More options",
-                            variant = TactileButtonVariant.Soft,
-                            onClick = { menuOpen = true },
-                            iconSize = 15.dp,
-                            visualSize = 34.dp,
-                        )
-                        SoodohDropdownMenu(
-                            expanded = menuOpen,
-                            onDismissRequest = { menuOpen = false },
-                        ) {
-                            SoodohDropdownItem(
-                                icon = PixelIcons.Reload,
-                                label = "Reload",
-                                onClick = {
-                                    menuOpen = false
-                                    session.reload()
-                                },
-                            )
-                            SoodohDropdownItem(
-                                icon = PixelIcons.Copy,
-                                label = "Copy link",
-                                onClick = {
-                                    menuOpen = false
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                    cm?.setPrimaryClip(ClipData.newPlainText("Clean URL", stripTrackingParams(tabState.url)))
-                                },
-                            )
-                            SoodohDropdownItem(
-                                icon = PixelIcons.Share,
-                                label = "Share",
-                                onClick = {
-                                    menuOpen = false
-                                    val share = Intent(Intent.ACTION_SEND).apply {
-                                        type = "text/plain"
-                                        putExtra(Intent.EXTRA_SUBJECT, tabState.title)
-                                        putExtra(Intent.EXTRA_TEXT, stripTrackingParams(tabState.url))
-                                    }
-                                    runCatching {
-                                        val chooser = Intent.createChooser(share, "Share link")
-                                        if (context !is android.app.Activity) {
-                                            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        }
-                                        context.startActivity(chooser)
                                     }
                                 },
-                            )
-                            SoodohDropdownItem(
-                                icon = PixelIcons.Monitor,
-                                label = if (tabState.desktopMode) "Mobile site" else "Desktop site",
-                                onClick = {
-                                    menuOpen = false
-                                    val next = !tabState.desktopMode
-                                    SoodohPreferences.setDesktopModeForSite(context, tabState.url, next)
-                                    session.applyDesktopMode(next, reload = true)
+                                onDragCancel = {
+                                    val h = rawSheetHeight
+                                    isDraggingSheet = false
+                                    scope.launch {
+                                        sheetHeightAnim.snapTo(h)
+                                        sheetHeightAnim.animateTo(minSheetPx, SoodohMotion.smoothSpring())
+                                    }
                                 },
-                            )
-                            SoodohDropdownDivider()
-                            SoodohDropdownItem(
-                                icon = PixelIcons.ExternalLink,
-                                label = "Open in soodoh-browse",
-                                onClick = {
-                                    menuOpen = false
-                                    onOpenInBrowser(tabState.url)
+                                onVerticalDrag = { change, amount ->
+                                    change.consume()
+                                    rawSheetHeight = (rawSheetHeight - amount).coerceIn(minSheetPx * 0.35f, fullHeightPx)
                                 },
                             )
                         }
-                    }
-                }
+                    } else {
+                        Modifier
+                    },
+                )
             }
 
-            if (animProgress > 0.01f) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                        .height(SoodohMetrics.ProgressBarHeight)
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(colors.basicGrayAlpha8),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(animProgress)
-                            .fillMaxHeight()
-                            .background(colors.brand500),
-                    )
-                }
-            }
-
-            val viewportShape = remember { RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp) }
+            // Seamless Chromium viewport (top-bar-only minimal layout)
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .clip(viewportShape)
-                    .background(colors.bgSubtle)
-                    .border(SoodohMetrics.HairlineThin, colors.borderDefault, viewportShape),
+                    .background(colors.bgSubtle),
             ) {
                 AndroidView(
                     factory = { ctx ->
@@ -837,13 +748,6 @@ private fun CustomTabRoot(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                             )
-                            outlineProvider = object : ViewOutlineProvider() {
-                                override fun getOutline(view: View, outline: Outline) {
-                                    if (view.width <= 0 || view.height <= 0) return
-                                    outline.setRoundRect(0, 0, view.width, (view.height + cornerRadiusPx).toInt(), cornerRadiusPx)
-                                }
-                            }
-                            clipToOutline = true
                             onPullProgress = { p, armed ->
                                 if (!pullRefreshing) {
                                     pullProgress = p
@@ -866,43 +770,19 @@ private fun CustomTabRoot(
                     modifier = Modifier.fillMaxSize(),
                 )
 
-                val animPull by animateFloatAsState(
-                    targetValue = if (pullRefreshing) 0.78f else pullProgress,
-                    animationSpec = SoodohMotion.snappySpring(),
-                    label = "ct_pull_refresh",
+                CustomTabPullIndicator(
+                    pullProgress = pullProgress,
+                    pullArmed = pullArmed,
+                    pullRefreshing = pullRefreshing,
+                    modifier = Modifier.align(Alignment.TopCenter),
                 )
-                if (animPull > 0.02f) {
-                    val pullMaxOffsetPx = with(density) { 74.dp.toPx() }
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .graphicsLayer {
-                                translationY = (animPull * pullMaxOffsetPx) - 18.dp.toPx()
-                                alpha = (animPull * 1.8f).coerceIn(0f, 1f)
-                                val s = 0.78f + animPull * 0.22f
-                                scaleX = s
-                                scaleY = s
-                            }
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .background(if (pullArmed || pullRefreshing) colors.brand500 else colors.bgCard)
-                            .border(
-                                width = SoodohMetrics.Hairline,
-                                color = if (pullArmed || pullRefreshing) colors.brand500 else colors.borderDarker,
-                                shape = CircleShape,
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        SoodohIcon(
-                            imageVector = PixelIcons.Reload,
-                            contentDescription = "Pull to refresh",
-                            tint = if (pullArmed || pullRefreshing) colors.onBrand else colors.textDefault,
-                            modifier = Modifier
-                                .size(16.dp)
-                                .graphicsLayer { rotationZ = if (pullRefreshing) 360f else animPull * 300f },
-                        )
-                    }
-                }
+
+                CustomTabToast(
+                    message = toastMessage,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 18.dp),
+                )
             }
         }
 
@@ -932,5 +812,419 @@ private fun CustomTabRoot(
             pending = pendingContextMenu,
             onDismiss = onDismissContextMenu,
         )
+    }
+}
+
+@Composable
+private fun CustomTabTopBar(
+    host: String,
+    title: String,
+    isSecure: Boolean,
+    showTitle: Boolean,
+    isPartialMode: Boolean,
+    partialResizable: Boolean,
+    isFullSurface: Boolean,
+    barInk: Color,
+    barMuted: Color,
+    isLoading: Boolean,
+    progress: Int,
+    canGoForward: Boolean,
+    desktopMode: Boolean,
+    shieldsActive: Boolean,
+    hasActiveDownload: Boolean,
+    dlCompleteFlash: Boolean,
+    aggregateDlProgress: Float,
+    menuOpen: Boolean,
+    onMenuOpenChange: (Boolean) -> Unit,
+    onClose: () -> Unit,
+    onCopyLink: () -> Unit,
+    onShare: () -> Unit,
+    onForward: () -> Unit,
+    onReloadOrStop: () -> Unit,
+    onToggleShields: () -> Unit,
+    onToggleDesktopMode: () -> Unit,
+    onOpenDownloads: () -> Unit,
+    onOpenInBrowser: () -> Unit,
+    dragModifier: Modifier,
+    modifier: Modifier = Modifier,
+) {
+    val pillBg = barInk.copy(alpha = 0.055f)
+    val pillBorder = barInk.copy(alpha = 0.08f)
+    val dividerColor = barInk.copy(alpha = 0.08f)
+    val pillShape = remember { RoundedCornerShape(13.dp) }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .then(if (isFullSurface) Modifier.statusBarsPadding() else Modifier)
+            .then(dragModifier),
+    ) {
+        if (isPartialMode && partialResizable) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 7.dp, bottom = 1.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(34.dp)
+                        .height(3.5.dp)
+                        .clip(CircleShape)
+                        .background(barInk.copy(alpha = 0.22f)),
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            CustomTabIconButton(
+                icon = PixelIcons.Close,
+                contentDescription = "Close",
+                tint = barInk,
+                surface = Color.Transparent,
+                size = 36.dp,
+                iconSize = 16.dp,
+                onClick = onClose,
+            )
+
+            // Minimal interactive identity pill — tap to copy clean tracking-free link
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(38.dp)
+                    .clip(pillShape)
+                    .background(pillBg)
+                    .border(SoodohMetrics.HairlineThin, pillBorder, pillShape)
+                    .clickable(onClick = onCopyLink)
+                    .padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SiteFavicon(domainOrUrl = host, size = 16.dp, cornerRadius = 4.dp)
+                Column(modifier = Modifier.weight(1f)) {
+                    if (showTitle) {
+                        BasicText(
+                            text = title.ifBlank { host },
+                            style = SoodohType.Label.copy(
+                                color = barInk,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        if (isSecure) {
+                            SoodohIcon(
+                                imageVector = PixelIcons.Lock,
+                                contentDescription = null,
+                                tint = barMuted,
+                                modifier = Modifier.size(9.5.dp),
+                            )
+                        }
+                        BasicText(
+                            text = host,
+                            style = SoodohType.Caption.copy(
+                                color = if (showTitle) barMuted else barInk,
+                                fontSize = if (showTitle) 10.5.sp else 12.5.sp,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            if (hasActiveDownload || dlCompleteFlash) {
+                DownloadProgressRingIcon(
+                    progress = aggregateDlProgress,
+                    isComplete = dlCompleteFlash && !hasActiveDownload,
+                    onClick = onOpenDownloads,
+                )
+            }
+
+            CustomTabIconButton(
+                icon = PixelIcons.ExternalLink,
+                contentDescription = "Open in Soodoh Browse",
+                tint = barInk,
+                surface = Color.Transparent,
+                size = 36.dp,
+                iconSize = 15.dp,
+                onClick = onOpenInBrowser,
+            )
+
+            Box {
+                CustomTabIconButton(
+                    icon = PixelIcons.MoreVertical,
+                    contentDescription = "More options",
+                    tint = barInk,
+                    surface = Color.Transparent,
+                    size = 36.dp,
+                    iconSize = 16.dp,
+                    onClick = { onMenuOpenChange(true) },
+                )
+                SoodohDropdownMenu(
+                    expanded = menuOpen,
+                    onDismissRequest = { onMenuOpenChange(false) },
+                ) {
+                    SoodohDropdownHeader(
+                        title = host,
+                        subtitle = if (isSecure) "Secure · Shields ${if (shieldsActive) "on" else "paused"}" else "Not secure",
+                    )
+                    SoodohDropdownDivider()
+                    if (canGoForward) {
+                        SoodohDropdownItem(
+                            icon = PixelIcons.ArrowRight,
+                            label = "Forward",
+                            onClick = {
+                                onMenuOpenChange(false)
+                                onForward()
+                            },
+                        )
+                    }
+                    SoodohDropdownItem(
+                        icon = if (isLoading) PixelIcons.Close else PixelIcons.Reload,
+                        label = if (isLoading) "Stop loading" else "Reload",
+                        onClick = {
+                            onMenuOpenChange(false)
+                            onReloadOrStop()
+                        },
+                    )
+                    SoodohDropdownItem(
+                        icon = PixelIcons.Share,
+                        label = "Share link",
+                        onClick = {
+                            onMenuOpenChange(false)
+                            onShare()
+                        },
+                    )
+                    SoodohDropdownItem(
+                        icon = PixelIcons.Copy,
+                        label = "Copy clean link",
+                        onClick = {
+                            onMenuOpenChange(false)
+                            onCopyLink()
+                        },
+                    )
+                    SoodohDropdownItem(
+                        icon = PixelIcons.Shield,
+                        label = if (shieldsActive) "Pause Shields for site" else "Enable Shields for site",
+                        onClick = {
+                            onMenuOpenChange(false)
+                            onToggleShields()
+                        },
+                    )
+                    SoodohDropdownItem(
+                        icon = PixelIcons.Monitor,
+                        label = if (desktopMode) "Mobile site" else "Desktop site",
+                        onClick = {
+                            onMenuOpenChange(false)
+                            onToggleDesktopMode()
+                        },
+                    )
+                    SoodohDropdownDivider()
+                    SoodohDropdownItem(
+                        icon = PixelIcons.ExternalLink,
+                        label = "Open in Soodoh Browse",
+                        onClick = {
+                            onMenuOpenChange(false)
+                            onOpenInBrowser()
+                        },
+                    )
+                }
+            }
+        }
+
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(SoodohMetrics.HairlineThin)
+                    .background(dividerColor),
+            )
+            CustomTabProgressBar(
+                isLoading = isLoading,
+                progress = progress,
+                modifier = Modifier.align(Alignment.BottomStart),
+            )
+        }
+    }
+}
+
+@Composable
+private fun CustomTabProgressBar(
+    isLoading: Boolean,
+    progress: Int,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Soodoh.colors
+    val targetProgress = if (isLoading) (progress / 100f).coerceIn(0.08f, 0.98f) else 0f
+    val animProgressState = animateFloatAsState(
+        targetValue = targetProgress,
+        animationSpec = SoodohMotion.snappySpring(),
+        label = "ct_progress",
+    )
+    val visible by remember { derivedStateOf { animProgressState.value > 0.01f } }
+    if (visible) {
+        Box(
+            modifier = modifier
+                .fillMaxWidth()
+                .height(2.dp)
+                .graphicsLayer {
+                    scaleX = animProgressState.value.coerceIn(0f, 1f)
+                    transformOrigin = TransformOrigin(0f, 0.5f)
+                }
+                .background(colors.brand500),
+        )
+    }
+}
+
+@Composable
+private fun CustomTabPullIndicator(
+    pullProgress: Float,
+    pullArmed: Boolean,
+    pullRefreshing: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Soodoh.colors
+    val density = LocalDensity.current
+    val animPullState = animateFloatAsState(
+        targetValue = if (pullRefreshing) 0.78f else pullProgress,
+        animationSpec = SoodohMotion.snappySpring(),
+        label = "ct_pull_refresh",
+    )
+    val visible by remember { derivedStateOf { animPullState.value > 0.02f } }
+    if (visible) {
+        val pullMaxOffsetPx = with(density) { 74.dp.toPx() }
+        val topInsetPx = with(density) { 18.dp.toPx() }
+        Box(
+            modifier = modifier
+                .graphicsLayer {
+                    val p = animPullState.value
+                    translationY = (p * pullMaxOffsetPx) - topInsetPx
+                    alpha = (p * 1.8f).coerceIn(0f, 1f)
+                    val s = 0.78f + p * 0.22f
+                    scaleX = s
+                    scaleY = s
+                }
+                .size(40.dp)
+                .clip(CircleShape)
+                .background(if (pullArmed || pullRefreshing) colors.brand500 else colors.bgCard)
+                .border(
+                    width = SoodohMetrics.Hairline,
+                    color = if (pullArmed || pullRefreshing) colors.brand500 else colors.borderDarker,
+                    shape = CircleShape,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            SoodohIcon(
+                imageVector = PixelIcons.Reload,
+                contentDescription = "Pull to refresh",
+                tint = if (pullArmed || pullRefreshing) colors.onBrand else colors.textDefault,
+                modifier = Modifier
+                    .size(16.dp)
+                    .graphicsLayer { rotationZ = if (pullRefreshing) 360f else animPullState.value * 300f },
+            )
+        }
+    }
+}
+
+@Composable
+private fun CustomTabIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    tint: Color,
+    surface: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    size: Dp = 38.dp,
+    iconSize: Dp = 16.dp,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scaleState = animateFloatAsState(
+        targetValue = if (pressed && enabled) 0.90f else 1f,
+        animationSpec = SoodohMotion.snappySpring(),
+        label = "ct_btn_scale",
+    )
+    val shape = remember { RoundedCornerShape(12.dp) }
+    Box(
+        modifier = modifier
+            .size(size)
+            .graphicsLayer {
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
+            }
+            .clip(shape)
+            .background(surface)
+            .semantics {
+                this.contentDescription = contentDescription
+                this.role = Role.Button
+            }
+            .clickable(
+                enabled = enabled,
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        SoodohIcon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(iconSize),
+        )
+    }
+}
+
+@Composable
+private fun CustomTabToast(
+    message: String?,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Soodoh.colors
+    val shape = remember { CircleShape }
+    AnimatedVisibility(
+        visible = message != null,
+        enter = fadeIn(tween(150)) + slideInVertically(SoodohMotion.snappySpring()) { it / 2 },
+        exit = fadeOut(tween(140)) + slideOutVertically(tween(140)) { it / 2 },
+        modifier = modifier,
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(shape)
+                .background(colors.textDefault)
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            SoodohIcon(
+                imageVector = PixelIcons.Check,
+                contentDescription = null,
+                tint = colors.bgCard,
+                modifier = Modifier.size(13.dp),
+            )
+            BasicText(
+                text = message.orEmpty(),
+                style = SoodohType.Caption.copy(
+                    color = colors.bgCard,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 12.sp,
+                ),
+            )
+        }
     }
 }

@@ -452,7 +452,7 @@ fun SpeedDialHomepage(
                             .pointerInput(folder.id, colWidthPx, colGapPx, rowHeightPx, holdToDragSlopPx) {
                                 val touchSlop = viewConfiguration.touchSlop
                                 awaitEachGesture {
-                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                                     // Never steal touches from active resize bars or an open dropdown menu.
                                     if (currentResizingId != null || currentOpenMenuKey != null) return@awaitEachGesture
                                     val startPos = down.position
@@ -494,7 +494,7 @@ fun SpeedDialHomepage(
 
                                     try {
                                         while (true) {
-                                            val event = awaitPointerEvent(PointerEventPass.Main)
+                                            val event = awaitPointerEvent(PointerEventPass.Initial)
                                             val change = event.changes.firstOrNull { it.id == down.id }
                                                 ?: event.changes.firstOrNull()
                                                 ?: break
@@ -867,6 +867,7 @@ private fun CompactListHomepage(
     var dragAnchorY by remember(folder.id) { mutableFloatStateOf(0f) }
     var dragOffsetX by remember(folder.id) { mutableFloatStateOf(0f) }
     var dragOffsetY by remember(folder.id) { mutableFloatStateOf(0f) }
+    var listSuppressClicksUntilMs by remember(folder.id) { mutableLongStateOf(0L) }
 
     val latestEntries by rememberUpdatedState(entries)
     val latestFolders by rememberUpdatedState(allFolders)
@@ -992,6 +993,7 @@ private fun CompactListHomepage(
                             delay(SoodohMotion.HOLD_GESTURE_DELAY_MS)
                             if (!movedBeforeHold && !draggingLocal) {
                                 holdTriggered = true
+                                listSuppressClicksUntilMs = SystemClock.elapsedRealtime() + 500L
                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                 if (entry is HomeGridEntry.Widget) onStartResize(entry.widget.id)
                                 onOpenMenu(keyStr)
@@ -1007,6 +1009,9 @@ private fun CompactListHomepage(
                                 if (!change.pressed) {
                                     holdJob.cancel()
                                     edgeTimerJob?.cancel()
+                                    if (holdTriggered && !draggingLocal) {
+                                        listSuppressClicksUntilMs = SystemClock.elapsedRealtime() + 380L
+                                    }
                                     break
                                 }
                                 val totalDx = change.position.x - startPos.x
@@ -1174,6 +1179,7 @@ private fun CompactListHomepage(
                                     onResizeCommit = { sz -> onResizeWidget(entry.widget.id, sz) },
                                     onExitResize = onExitResize,
                                     onDelete = { onDeleteWidget(entry.widget.id) },
+                                    modifier = Modifier.fillMaxSize(),
                                 )
                             }
                             is HomeGridEntry.Site -> {
@@ -1205,7 +1211,16 @@ private fun CompactListHomepage(
                                             .clickable(
                                                 interactionSource = interaction,
                                                 indication = null,
-                                                onClick = { if (!isDragging) onSiteClick(site) },
+                                                onClick = {
+                                                    val now = SystemClock.elapsedRealtime()
+                                                    if (resizingWidgetId != null) {
+                                                        onExitResize()
+                                                        return@clickable
+                                                    }
+                                                    if (!isDragging && openMenuEntryKey == null && draggingKey == null && now >= listSuppressClicksUntilMs) {
+                                                        onSiteClick(site)
+                                                    }
+                                                },
                                             )
                                             .padding(horizontal = 12.dp),
                                         verticalAlignment = Alignment.CenterVertically,

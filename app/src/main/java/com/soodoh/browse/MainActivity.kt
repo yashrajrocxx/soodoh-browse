@@ -52,6 +52,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.LaunchedEffect
@@ -79,6 +80,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -127,6 +130,8 @@ import com.soodoh.browse.ui.components.soodoh.SoodohBottomSheet
 import com.soodoh.browse.ui.components.soodoh.SoodohSheetRow
 import com.soodoh.browse.ui.components.soodoh.SoodohSidebar
 import com.soodoh.browse.ui.components.soodoh.SpeedDialHomepage
+import com.soodoh.browse.ui.components.soodoh.LocalHomeVisible
+import com.soodoh.browse.ui.components.soodoh.LocalWidgetGradientsEnabled
 import com.soodoh.browse.ui.components.soodoh.WidgetsSheet
 import com.soodoh.browse.ui.components.soodoh.clearWallpaperPhoto
 import com.soodoh.browse.ui.components.soodoh.importWallpaperPhoto
@@ -708,6 +713,8 @@ private fun SoodohBrowserRoot(
             .background(colors.bgSubtle),
     ) {
         val isTabletOrDesktop = maxWidth >= 768.dp && !isFullscreen
+        val bottomBarCenterFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+        val reducedMotion = Soodoh.reducedMotion
 
         Row(modifier = Modifier.fillMaxSize()) {
             if (isTabletOrDesktop) {
@@ -798,11 +805,19 @@ private fun SoodohBrowserRoot(
                         ) {
                             val isHomeWallpaperVisible = activeTab.isNewTab &&
                                 !state.isSwitcherOpen &&
+                                !state.isSearchOpen &&
+                                !showMoreSheet &&
+                                !showWidgetsSheet &&
+                                state.activePanel == OverlayPanel.NONE &&
                                 !showSettingsDialog &&
                                 !showAboutScreen &&
                                 !showFilterListsScreen &&
                                 !showExtensionsScreen
-                            SpeedDialHomepage(
+                            CompositionLocalProvider(
+                        LocalHomeVisible provides isHomeWallpaperVisible,
+                        LocalWidgetGradientsEnabled provides state.settings.widgetGradientsEnabled,
+                    ) {
+                                SpeedDialHomepage(
                                 folders = state.speedDialFolders,
                                 activeFolderIndex = state.activeFolderIndex,
                                 editingPinId = state.editingPinId,
@@ -840,6 +855,7 @@ private fun SoodohBrowserRoot(
                                 showTitles = state.settings.showSpeedDialTitles,
                                 isWallpaperActive = isHomeWallpaperVisible,
                             )
+                            }
                         }
 
                         if (!isFullscreen) {
@@ -954,10 +970,8 @@ private fun SoodohBrowserRoot(
                 // Bottom bar stays mounted for 1:1 compositor finger tracking at 120 FPS (zero recomposition).
                 androidx.compose.animation.AnimatedVisibility(
                     visible = showBottomBar,
-                    enter = fadeIn(tween(150, easing = SoodohMotion.SheetEasing)) +
-                        slideInVertically(SoodohMotion.smoothSpring()) { it },
-                    exit = fadeOut(tween(120, easing = SoodohMotion.SheetEasing)) +
-                        slideOutVertically(SoodohMotion.sheetEase(180)) { it },
+                    enter = SoodohMotion.bottomBarEnter(reducedMotion),
+                    exit = SoodohMotion.bottomBarExit(reducedMotion),
                     modifier = Modifier.align(Alignment.BottomCenter),
                 ) {
                     FloatingBottomBar(
@@ -978,6 +992,7 @@ private fun SoodohBrowserRoot(
                         downloadProgress = downloadProgress,
                         downloadCompleteFlash = downloadCompleteFlash,
                         onDownloadClick = { store.openPanel(OverlayPanel.DOWNLOADS) },
+                        centerFocusRequester = bottomBarCenterFocus,
                         isSecure = activeTab.isSecure,
                         isPrivate = activeTab.isPrivate,
                         isMinimized = false,
@@ -1100,6 +1115,7 @@ private fun SoodohBrowserRoot(
             onSuggestionClick = { s -> store.navigateActiveTab(s.targetUrl, s.title) },
             onOpenUrl = { url, title -> store.navigateActiveTab(url, title) },
             onDismiss = { store.closeSearch() },
+            openerFocusRequester = bottomBarCenterFocus,
         )
 
         val managedDownloads by SoodohDownloadManager.downloads.collectAsStateWithLifecycle()
@@ -1532,6 +1548,7 @@ private fun SoodohBrowserRoot(
         WidgetsSheet(
             visible = showWidgetsSheet,
             activeFolderName = activeFolder.name,
+            widgetGradientsEnabled = state.settings.widgetGradientsEnabled,
             onAddWidget = { type, size ->
                 store.addWidgetToFolder(activeFolder.id, type, size)
             },
@@ -1567,6 +1584,7 @@ private fun SoodohBrowserRoot(
             onSpeedDialLayoutChange = { store.setSpeedDialLayout(it) },
             onSpeedDialColumnsChange = { store.setSpeedDialColumns(it) },
             onShowSpeedDialTitlesChange = { store.setShowSpeedDialTitles(it) },
+            onWidgetGradientsChange = { store.setWidgetGradientsEnabled(it) },
             onOpenExtensions = { showExtensionsScreen = true },
             onSearchEngineChange = { store.setSearchEngine(it) },
             onAutoArchiveChange = { store.setAutoArchive(it) },
@@ -1610,6 +1628,15 @@ private fun SoodohBrowserRoot(
             onInstallArchiveClick = {
                 extensionPicker.launch(
                     arrayOf("application/zip", "application/x-chrome-extension", "application/octet-stream", "*/*"),
+                )
+            },
+            onOpenChromeWebStore = {
+                showExtensionsScreen = false
+                showSettingsDialog = false
+                store.openNewTab(
+                    focusSearch = false,
+                    url = "https://chromewebstore.google.com/",
+                    switchToIt = true,
                 )
             },
             onOpenExtensionPage = { url, title ->
@@ -1757,6 +1784,7 @@ private fun MenuQuickTile(
             .clip(shape)
             .background(colors.bgCard)
             .border(SoodohMetrics.HairlineThin, colors.borderDefault, shape)
+            .semantics(mergeDescendants = true) { contentDescription = label }
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(vertical = 12.dp, horizontal = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,

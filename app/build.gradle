@@ -106,10 +106,18 @@ android {
             excludes += [
                 '/META-INF/{AL2.0,LGPL2.1}',
                 '/META-INF/*.kotlin_module',
+                '/META-INF/*.version',
+                '/META-INF/CHANGES',
+                '/META-INF/README.md',
                 'DebugProbesKt.bin',
                 'kotlin-tooling-metadata.json',
             ]
         }
+    }
+
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
     }
 }
 

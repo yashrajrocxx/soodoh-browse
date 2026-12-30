@@ -337,7 +337,8 @@ object SoodohBackupManager {
                 .put("homepageWallpaper", s.homepageWallpaper.name)
                 .put("speedDialLayout", s.speedDialLayout.name)
                 .put("speedDialColumns", s.speedDialColumns)
-                .put("showSpeedDialTitles", s.showSpeedDialTitles),
+                .put("showSpeedDialTitles", s.showSpeedDialTitles)
+                .put("widgetGradientsEnabled", s.widgetGradientsEnabled),
         )
 
         root.put(
@@ -468,6 +469,7 @@ object SoodohBackupManager {
             speedDialLayout = runCatching { SpeedDialLayout.valueOf(so.optString("speedDialLayout")) }.getOrDefault(SpeedDialLayout.GRID),
             speedDialColumns = so.optInt("speedDialColumns", 4).coerceIn(3, 5),
             showSpeedDialTitles = so.optBoolean("showSpeedDialTitles", true),
+            widgetGradientsEnabled = so.optBoolean("widgetGradientsEnabled", true),
         )
 
         val ep = root.optJSONObject("enginePrefs") ?: JSONObject()

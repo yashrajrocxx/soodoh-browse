@@ -117,11 +117,11 @@ private fun rememberTopBarPalette(barBackground: Color): TopBarPalette {
                 isDark = colors.bgSidebar.luminance() < 0.45f,
                 isDefaultSurface = true,
                 activeBg = colors.bgCard,
-                inactiveBg = colors.bgSidebarSubtle,
+                inactiveBg = colors.bgSidebarSubtle.copy(alpha = 0.6f),
                 activeBorder = colors.borderDarker,
-                inactiveBorder = colors.borderDefault,
+                inactiveBorder = colors.borderDefault.copy(alpha = 0.45f),
                 activeText = colors.textDefault,
-                inactiveText = colors.textSubtle,
+                inactiveText = colors.textMuted,
                 badgeBg = colors.bgInputSoft,
                 plusBg = colors.bgCard,
                 plusBorder = colors.borderDarker,
@@ -318,7 +318,7 @@ fun TopTabBar(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    items(tabs, key = { it.id }) { tab ->
+                    items(tabs, key = { it.id }, contentType = { "tab_pill" }) { tab ->
                         val otherUnpinnedCount = remember(tabs, tab.id) {
                             tabs.count { it.id != tab.id && !it.isPinned }
                         }
@@ -517,9 +517,9 @@ private fun TopTabChip(
     val elevationState = animateDpAsState(
         targetValue = (when {
             menuExpanded -> 5.dp
-            pressed -> 1.dp
+            pressed && isActive -> 1.dp
             isActive -> 3.dp
-            else -> 1.dp
+            else -> 0.dp
         }) * palette.shadowScale,
         animationSpec = SoodohMotion.snappySpring(),
         label = "tab_chip_elev",
@@ -563,7 +563,8 @@ private fun TopTabChip(
                 val s = (1f - dragProgress * 0.14f) * pressScaleState.value
                 scaleX = s
                 scaleY = s
-                shadowElevation = elevationState.value.toPx().coerceAtLeast(0f)
+                val elevPx = elevationState.value.toPx().coerceAtLeast(0f)
+                shadowElevation = if (isActive || menuExpanded) elevPx else 0f
                 shape = chipShape
                 clip = false
                 ambientShadowColor = colors.shadowAmbient

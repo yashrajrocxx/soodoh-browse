@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import androidx.compose.runtime.Immutable
 import com.cefrium.Cefrium
 import com.cefrium.CefriumProfile
 import kotlinx.coroutines.Dispatchers
@@ -23,6 +24,7 @@ import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipInputStream
 
+@Immutable
 data class ExtensionUiItem(
     val id: String,
     val name: String,

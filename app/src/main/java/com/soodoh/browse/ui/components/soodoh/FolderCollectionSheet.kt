@@ -420,7 +420,7 @@ fun ReorderableFolderList(
             },
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        itemsIndexed(folders, key = { _, f -> f.id }) { _, folder ->
+        itemsIndexed(folders, key = { _, f -> f.id }, contentType = { _, _ -> "folder_row" }) { _, folder ->
             val isDragging = draggingId == folder.id
             val isRenaming = renamingId == folder.id
             val isConfirmDel = confirmDeleteId == folder.id

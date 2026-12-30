@@ -139,6 +139,7 @@ fun SettingsDialog(
     onSpeedDialLayoutChange: (SpeedDialLayout) -> Unit = {},
     onSpeedDialColumnsChange: (Int) -> Unit = {},
     onShowSpeedDialTitlesChange: (Boolean) -> Unit = {},
+    onWidgetGradientsChange: (Boolean) -> Unit = {},
     onOpenExtensions: () -> Unit = {},
     onSearchEngineChange: (SearchEngine) -> Unit,
     onAutoArchiveChange: (AutoArchivePolicy) -> Unit,
@@ -455,6 +456,14 @@ fun SettingsDialog(
                                             onToggle = { onShowSpeedDialTitlesChange(!settings.showSpeedDialTitles) },
                                         )
                                     }
+                                    SettingsFullDivider()
+                                    SettingsToggleRow(
+                                        icon = PixelIcons.Zap,
+                                        title = "Widget gradients",
+                                        subtitle = "Warm accent glow behind Home widgets",
+                                        checked = settings.widgetGradientsEnabled,
+                                        onToggle = { onWidgetGradientsChange(!settings.widgetGradientsEnabled) },
+                                    )
                                 }
                             }
                         }

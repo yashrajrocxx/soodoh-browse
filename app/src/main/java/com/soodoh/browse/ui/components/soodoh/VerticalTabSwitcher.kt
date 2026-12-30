@@ -239,7 +239,7 @@ fun VerticalTabSwitcher(
                     contentPadding = PaddingValues(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(pinnedTabs, key = { "pin_${it.id}" }) { tab ->
+                    items(pinnedTabs, key = { "pin_${it.id}" }, contentType = { "pinned_tab" }) { tab ->
                         PinnedTabPill(
                             tab = tab,
                             isActive = tab.id == activeTabId,
@@ -267,7 +267,7 @@ fun VerticalTabSwitcher(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                items(regularTabs, key = { it.id }) { tab ->
+                items(regularTabs, key = { it.id }, contentType = { "regular_tab" }) { tab ->
                     TabGridCard(
                         tab = tab,
                         isActive = tab.id == activeTabId,

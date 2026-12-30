@@ -234,8 +234,8 @@ class BottomBarScrollController(
     private fun snapFromCurrentPosition() {
         val current = fractionState.floatValue
         val nextTarget = when {
-            lastDy > 4 && current >= 0.16f -> 1f
-            lastDy < -4 && current <= 0.84f -> 0f
+            lastDy > 2 && current >= 0.12f -> 1f
+            lastDy < -2 && current <= 0.88f -> 0f
             current >= 0.5f -> 1f
             else -> 0f
         }
@@ -274,7 +274,10 @@ class BottomBarScrollController(
     }
 
     private fun snapTo(value: Float) {
-        if (Looper.myLooper() != Looper.getMainLooper()) return
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { snapTo(value) }
+            return
+        }
         animator?.cancel()
         animator = null
         targetSnap = value
@@ -284,7 +287,10 @@ class BottomBarScrollController(
     }
 
     private fun animateTo(target: Float) {
-        if (Looper.myLooper() != Looper.getMainLooper()) return
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { animateTo(target) }
+            return
+        }
         mainHandler.removeCallbacks(settleRunnable)
         val start = fractionState.floatValue
         val distance = abs(target - start)

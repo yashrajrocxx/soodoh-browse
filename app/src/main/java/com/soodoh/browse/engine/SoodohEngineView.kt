@@ -176,7 +176,10 @@ class SoodohEngineView @JvmOverloads constructor(
                     ptrArmed = false
                     ptrAnchorY = downY
                     val barHidden = isBottomBarHidden?.invoke() == true
-                    gestureOnRootScrollable = session.isRootScrollable(minRootScrollPx)
+                    if (!session.hasScrollObserver()) {
+                        session.ensureScrollObserver()
+                    }
+                    gestureOnRootScrollable = session.hasScrollObserver() && session.isRootScrollable(minRootScrollPx)
                     // Allow top-edge pull-to-refresh only when the bottom bar isn't currently hidden
                     // (so swipe-down on Shorts/Reels reveals the bottom bar cleanly instead of refreshing!).
                     pullEligible = curY <= topEdgeTolerancePx && !barHidden

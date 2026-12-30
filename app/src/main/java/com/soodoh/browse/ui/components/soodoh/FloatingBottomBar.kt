@@ -17,6 +17,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -48,18 +49,27 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -110,9 +120,11 @@ fun FloatingBottomBar(
     downloadProgress: Float = 0f,
     downloadCompleteFlash: Boolean = false,
     onDownloadClick: () -> Unit = {},
+    centerFocusRequester: FocusRequester? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = Soodoh.colors
+    val reducedMotion = Soodoh.reducedMotion
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
@@ -144,12 +156,12 @@ fun FloatingBottomBar(
         spring<Float>(dampingRatio = 0.88f, stiffness = 560f)
     }
 
-    val rubberDragX = if (isSwiping) {
-        (tanh((rawDragX / maxRubberPx).toDouble()).toFloat()) * maxRubberPx
-    } else {
-        dragSettle.value
+    val rubberDragX = when {
+        reducedMotion -> 0f
+        isSwiping -> (tanh((rawDragX / maxRubberPx).toDouble()).toFloat()) * maxRubberPx
+        else -> dragSettle.value
     }
-    val dragProgress = (abs(rubberDragX) / (maxRubberPx * 0.85f)).coerceIn(0f, 1f)
+    val dragProgress = if (reducedMotion) 0f else (abs(rubberDragX) / (maxRubberPx * 0.85f)).coerceIn(0f, 1f)
     val pullingLeft = rubberDragX < -1f
     val pullingRight = rubberDragX > 1f
     val cueAlpha = ((dragProgress - 0.16f) / 0.50f).coerceIn(0f, 0.92f)
@@ -157,14 +169,13 @@ fun FloatingBottomBar(
     val sideShape = remember { RoundedCornerShape(14.dp) }
     val centerShape = remember { RoundedCornerShape(14.dp) }
     val sideBorderColor = if (colors.isLight) colors.borderDefault.copy(alpha = 0.92f) else colors.borderDarker
-    val centerBorderColor by animateColorAsState(
-        targetValue = if (armedDir != 0) colors.brand500.copy(alpha = 0.55f) else colors.borderDarker,
-        animationSpec = SoodohMotion.snappySpring(),
-        label = "bar3_armed_border",
-    )
 
-    val cleanDisplayLabel = remember(centerLabel, isNewTab) {
-        if (isNewTab) centerLabel else centerLabel.removePrefix("www.")
+    val cleanDisplayLabel = remember(centerLabel, isNewTab, isPrivate) {
+        when {
+            isNewTab && isPrivate -> "Private"
+            isNewTab -> centerLabel
+            else -> centerLabel.removePrefix("www.")
+        }
     }
     val fallbackChar = remember(cleanDisplayLabel) {
         cleanDisplayLabel.firstOrNull()?.uppercase() ?: "•"
@@ -218,14 +229,14 @@ fun FloatingBottomBar(
             val centerElevState = animateDpAsState(
                 targetValue = when {
                     centerPressed -> 2.dp
-                    isSwiping -> 10.dp
+                    isSwiping && !reducedMotion -> 10.dp
                     else -> 8.dp
                 },
                 animationSpec = SoodohMotion.snappySpring(),
                 label = "bar3_center_elev",
             )
             val swipeScaleState = animateFloatAsState(
-                targetValue = if (isSwiping) 1.02f else 1f,
+                targetValue = if (isSwiping && !reducedMotion) 1.02f else 1f,
                 animationSpec = SoodohMotion.snappySpring(),
                 label = "bar3_swipe_scale",
             )
@@ -277,13 +288,43 @@ fun FloatingBottomBar(
                     modifier = Modifier
                         .width(186.dp)
                         .height(50.dp)
+                        .then(
+                            if (centerFocusRequester != null) {
+                                Modifier.focusRequester(centerFocusRequester)
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .focusable(interactionSource = centerInteraction)
+                        .onPreviewKeyEvent { event ->
+                            if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                            when (event.key) {
+                                Key.DirectionLeft -> {
+                                    lastSwipeDir = -1
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSwipeRight()
+                                    true
+                                }
+                                Key.DirectionRight -> {
+                                    lastSwipeDir = 1
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSwipeLeft()
+                                    true
+                                }
+                                Key.Enter, Key.NumPadEnter, Key.Spacebar -> {
+                                    if (isMinimized) onExpandClick() else onCenterClick()
+                                    true
+                                }
+                                else -> false
+                            }
+                        }
                         .graphicsLayer {
                             translationX = rubberDragX * 0.48f
                             val s = swipeScaleState.value
                             scaleX = s
                             scaleY = s
                         }
-                        .pointerInput(isNewTab, isMinimized) {
+                        .pointerInput(isNewTab, isMinimized, reducedMotion) {
                             val vt = VelocityTracker()
                             var totalDx = 0f
                             detectHorizontalDragGestures(
@@ -297,13 +338,21 @@ fun FloatingBottomBar(
                                 onDragEnd = {
                                     val vx = vt.calculateVelocity().x
                                     val dx = totalDx
-                                    val rubberSnapshot = (tanh((rawDragX / maxRubberPx).toDouble()).toFloat()) * maxRubberPx
+                                    val rubberSnapshot = if (reducedMotion) {
+                                        0f
+                                    } else {
+                                        (tanh((rawDragX / maxRubberPx).toDouble()).toFloat()) * maxRubberPx
+                                    }
                                     isSwiping = false
                                     armedDir = 0
                                     rawDragX = 0f
                                     scope.launch {
                                         dragSettle.snapTo(rubberSnapshot)
-                                        dragSettle.animateTo(0f, settleSpring)
+                                        if (reducedMotion) {
+                                            dragSettle.snapTo(0f)
+                                        } else {
+                                            dragSettle.animateTo(0f, settleSpring)
+                                        }
                                     }
 
                                     val shouldLeft = dx <= -swipeThresholdPx || (vx <= -flingVelocityPx && dx < -12f)
@@ -319,13 +368,21 @@ fun FloatingBottomBar(
                                     }
                                 },
                                 onDragCancel = {
-                                    val rubberSnapshot = (tanh((rawDragX / maxRubberPx).toDouble()).toFloat()) * maxRubberPx
+                                    val rubberSnapshot = if (reducedMotion) {
+                                        0f
+                                    } else {
+                                        (tanh((rawDragX / maxRubberPx).toDouble()).toFloat()) * maxRubberPx
+                                    }
                                     isSwiping = false
                                     armedDir = 0
                                     rawDragX = 0f
                                     scope.launch {
                                         dragSettle.snapTo(rubberSnapshot)
-                                        dragSettle.animateTo(0f, settleSpring)
+                                        if (reducedMotion) {
+                                            dragSettle.snapTo(0f)
+                                        } else {
+                                            dragSettle.animateTo(0f, settleSpring)
+                                        }
                                     }
                                 },
                                 onHorizontalDrag = { change, amount ->
@@ -356,6 +413,22 @@ fun FloatingBottomBar(
                             } else {
                                 "Address $cleanDisplayLabel. Tap to enter URL or swipe to switch tab."
                             }
+                            customActions = listOf(
+                                CustomAccessibilityAction(
+                                    label = if (isNewTab) "Previous folder" else "Previous tab",
+                                ) {
+                                    lastSwipeDir = -1
+                                    onSwipeRight()
+                                    true
+                                },
+                                CustomAccessibilityAction(
+                                    label = if (isNewTab) "Next folder" else "Next tab",
+                                ) {
+                                    lastSwipeDir = 1
+                                    onSwipeLeft()
+                                    true
+                                },
+                            )
                         }
                         .testTag("bottom_bar_center"),
                     contentAlignment = Alignment.Center,
@@ -376,7 +449,7 @@ fun FloatingBottomBar(
                             .background(centerBg)
                             .border(
                                 width = SoodohMetrics.Hairline,
-                                color = centerBorderColor,
+                                color = colors.borderDarker,
                                 shape = centerShape,
                             )
                             .padding(horizontal = 12.dp)
@@ -398,22 +471,20 @@ fun FloatingBottomBar(
                                 modifier = Modifier.weight(1f, fill = false),
                             ) {
                                 // Keep leading icon anchored cleanly in place (never slides clumsily across pill)
-                                if (!isNewTab) {
-                                    if (isPrivate) {
-                                        SoodohIcon(
-                                            imageVector = PixelIcons.Shield,
-                                            contentDescription = null,
-                                            tint = colors.textSubtle,
-                                            modifier = Modifier.size(15.dp),
-                                        )
-                                    } else {
-                                        SiteFavicon(
-                                            domainOrUrl = domainOrUrl,
-                                            fallbackLabel = fallbackChar,
-                                            size = 18.dp,
-                                            cornerRadius = 5.dp,
-                                        )
-                                    }
+                                if (isPrivate) {
+                                    SoodohIcon(
+                                        imageVector = PixelIcons.Shield,
+                                        contentDescription = null,
+                                        tint = colors.textSubtle,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                } else if (!isNewTab) {
+                                    SiteFavicon(
+                                        domainOrUrl = domainOrUrl,
+                                        fallbackLabel = fallbackChar,
+                                        size = 18.dp,
+                                        cornerRadius = 5.dp,
+                                    )
                                 } else if (folderPageLabel != null) {
                                     SoodohIcon(
                                         imageVector = PixelIcons.Search,
@@ -427,14 +498,18 @@ fun FloatingBottomBar(
                                 AnimatedContent(
                                     targetState = cleanDisplayLabel,
                                     transitionSpec = {
-                                        val dir = if (computedDir >= 0) 1 else -1
-                                        val travelPx = with(density) { 12.dp.toPx().toInt() }
-                                        (fadeIn(tween(170, easing = SoodohMotion.SheetEasing)) +
-                                            slideInHorizontally(tween(190, easing = SoodohMotion.SheetEasing)) { dir * travelPx })
-                                            .togetherWith(
-                                                fadeOut(tween(110, easing = SoodohMotion.SheetEasing)) +
-                                                    slideOutHorizontally(tween(130, easing = SoodohMotion.SheetEasing)) { -dir * travelPx },
-                                            )
+                                        if (reducedMotion) {
+                                            fadeIn(tween(80)) togetherWith fadeOut(tween(60))
+                                        } else {
+                                            val dir = if (computedDir >= 0) 1 else -1
+                                            val travelPx = with(density) { 12.dp.toPx().toInt() }
+                                            (fadeIn(tween(170, easing = SoodohMotion.SheetEasing)) +
+                                                slideInHorizontally(tween(190, easing = SoodohMotion.SheetEasing)) { dir * travelPx })
+                                                .togetherWith(
+                                                    fadeOut(tween(110, easing = SoodohMotion.SheetEasing)) +
+                                                        slideOutHorizontally(tween(130, easing = SoodohMotion.SheetEasing)) { -dir * travelPx },
+                                                )
+                                        }
                                     },
                                     label = "bar3_label_swap",
                                 ) { label ->
@@ -661,7 +736,7 @@ fun DownloadFlyIntoBarEffect(
     triggerNonce: Int,
     modifier: Modifier = Modifier,
 ) {
-    if (triggerNonce <= 0) return
+    if (triggerNonce <= 0 || Soodoh.reducedMotion) return
     val colors = Soodoh.colors
     val density = LocalDensity.current
     val progress = remember(triggerNonce) { Animatable(0f) }

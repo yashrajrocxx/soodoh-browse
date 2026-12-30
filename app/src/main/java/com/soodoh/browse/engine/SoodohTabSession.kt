@@ -15,6 +15,7 @@ import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import android.webkit.ValueCallback
 import android.widget.Toast
+import androidx.compose.runtime.Immutable
 import com.cefrium.CefriumBrowser
 import com.cefrium.CefriumChromeClient
 import com.cefrium.CefriumContextMenu
@@ -44,6 +45,7 @@ import java.io.File
 import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 
+@Immutable
 data class TabState(
     val url: String = "",
     val title: String = "",
@@ -752,7 +754,7 @@ class SoodohTabSession(
         docStartCosmeticInstalled = false
     }
 
-    /** Installs a zero-flash document-start stylesheet script for the given origin via Cefrium 0.24.1. */
+    /** Injects an instant "Add to Soodoh" / "Remove from Soodoh" CTA on Chrome Web Store detail pages (signed-in or signed-out). */
     internal fun maybeInjectChromeWebStoreButton(b: CefriumBrowser, url: String) {
         val extId = ExtensionsManager.parseChromeWebStoreExtensionId(url) ?: return
         val installed = ExtensionsManager.isInstalled(extId)
@@ -778,7 +780,7 @@ class SoodohTabSession(
                   label.textContent = 'Installing...';
                   btn.appendChild(spinner);
                   btn.appendChild(label);
-                  btn.style.background = '#fa5d19';
+                  btn.style.background = '#fa500f';
                   btn.style.border = 'none';
                   btn.style.color = '#ffffff';
                   btn.style.opacity = '0.92';
@@ -786,15 +788,15 @@ class SoodohTabSession(
                   const label = document.createElement('span');
                   label.textContent = 'Remove from Soodoh';
                   btn.appendChild(label);
-                  btn.style.background = 'rgba(229,72,77,0.18)';
-                  btn.style.border = '1px solid rgba(229,72,77,0.6)';
-                  btn.style.color = '#ff8b8e';
+                  btn.style.background = 'rgba(229,72,77,0.16)';
+                  btn.style.border = '1px solid rgba(229,72,77,0.58)';
+                  btn.style.color = '#e5484d';
                   btn.style.opacity = '1';
                 } else {
                   const label = document.createElement('span');
                   label.textContent = 'Add to Soodoh';
                   btn.appendChild(label);
-                  btn.style.background = '#fa5d19';
+                  btn.style.background = '#fa500f';
                   btn.style.border = 'none';
                   btn.style.color = '#ffffff';
                   btn.style.opacity = '1';
@@ -811,27 +813,36 @@ class SoodohTabSession(
                 label.textContent = text;
                 btn.appendChild(label);
               }
-              function decorate() {
-                const existing = document.getElementById('soodoh-cws-btn');
-                if (existing) {
-                  existing.dataset.installed = installed ? '1' : '0';
-                  existing.dataset.busy = busy ? '1' : '0';
-                  renderButtonState(existing);
-                  return true;
-                }
-                const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
-                const target = buttons.find(el => {
+              function findNativeCta() {
+                const nodes = document.querySelectorAll('button, [role="button"], a[href]');
+                for (let i = 0; i < nodes.length; i++) {
+                  const el = nodes[i];
+                  if (el.id === 'soodoh-cws-btn' || el.closest('#soodoh-cws-wrap')) continue;
                   const t = (el.innerText || el.textContent || '').trim().toLowerCase();
-                  return t.includes('added to desktop') ||
+                  if (!t || t.length > 64) continue;
+                  if (
+                    t.includes('added to desktop') ||
+                    t.includes('add to desktop') ||
+                    t.includes('sign in to add') ||
                     t.includes('add to chrome') ||
                     t.includes('available on chrome') ||
                     t.includes('remove from chrome') ||
-                    t.includes('get extension');
-                });
-                if (!target) return false;
+                    t.includes('get extension') ||
+                    t.includes('switch to chrome') ||
+                    t.includes('get chrome') ||
+                    t.includes('install on desktop') ||
+                    t.includes('send to your devices')
+                  ) {
+                    return el;
+                  }
+                }
+                return null;
+              }
+              function createButton() {
                 const btn = document.createElement('button');
                 btn.id = 'soodoh-cws-btn';
                 btn.type = 'button';
+                btn.dataset.extId = extId;
                 btn.dataset.installed = installed ? '1' : '0';
                 btn.dataset.busy = busy ? '1' : '0';
                 btn.style.cssText = [
@@ -845,6 +856,7 @@ class SoodohTabSession(
                   'border-radius:999px',
                   'font:600 15px/1 -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif',
                   'cursor:pointer',
+                  'box-sizing:border-box',
                   'transition:transform .12s ease,opacity .12s ease,background .18s ease'
                 ].join(';');
                 renderButtonState(btn);
@@ -852,34 +864,84 @@ class SoodohTabSession(
                   e.preventDefault();
                   e.stopPropagation();
                   if (btn.dataset.busy === '1') return;
+                  const id = btn.dataset.extId || extId;
                   if (btn.dataset.installed === '1') {
                     btn.dataset.busy = '1';
                     setLoadingLabel(btn, 'Removing...', false);
-                    window.location.href = 'soodoh-ext-remove://' + extId;
+                    window.location.href = 'soodoh-ext-remove://' + id;
                   } else {
                     btn.dataset.busy = '1';
                     setLoadingLabel(btn, 'Installing...', true);
-                    window.location.href = 'soodoh-ext-install://' + extId;
+                    window.location.href = 'soodoh-ext-install://' + id;
                   }
                 });
-                const host = target.parentElement;
-                if (host) {
-                  host.style.display = 'flex';
-                  host.style.justifyContent = 'center';
-                  host.insertBefore(btn, target);
-                } else {
-                  target.insertAdjacentElement('afterend', btn);
+                return btn;
+              }
+              function decorate() {
+                const target = findNativeCta();
+                const existing = document.getElementById('soodoh-cws-btn');
+                if (existing) {
+                  existing.dataset.extId = extId;
+                  existing.dataset.installed = installed ? '1' : '0';
+                  existing.dataset.busy = busy ? '1' : '0';
+                  renderButtonState(existing);
+                  if (target && target.style.display !== 'none') {
+                    target.style.display = 'none';
+                  }
+                  return !!target;
                 }
-                // Hide original Chrome Web Store desktop-only button only after ours is mounted cleanly!
-                target.style.display = 'none';
-                return true;
+                if (target) {
+                  const btn = createButton();
+                  const host = target.parentElement;
+                  if (host) {
+                    host.style.display = 'flex';
+                    host.style.justifyContent = 'center';
+                    host.insertBefore(btn, target);
+                  } else {
+                    target.insertAdjacentElement('afterend', btn);
+                  }
+                  target.style.display = 'none';
+                  return true;
+                }
+                // Fallback for signed-out / mobile CWS layouts where Google omits the native CTA button
+                const h1 = document.querySelector('main h1, section h1, h1');
+                if (h1 && (h1.innerText || h1.textContent || '').trim().length > 0) {
+                  const wrap = document.createElement('div');
+                  wrap.id = 'soodoh-cws-wrap';
+                  wrap.style.cssText = 'display:flex;justify-content:flex-start;margin:14px 0 6px 0;width:100%;';
+                  wrap.appendChild(createButton());
+                  const anchor = h1.parentElement || h1;
+                  anchor.insertAdjacentElement('afterend', wrap);
+                  return false; // keep observing briefly in case native CTA hydrates and needs hiding
+                }
+                return false;
+              }
+              if (window.__soodohCwsObserver) {
+                try { window.__soodohCwsObserver.disconnect(); } catch (_) {}
+                window.__soodohCwsObserver = null;
               }
               if (!decorate()) {
-                let tries = 0;
-                const timer = setInterval(() => {
-                  tries++;
-                  if (decorate() || tries > 15) clearInterval(timer);
-                }, 350);
+                let rafPending = false;
+                const obs = new MutationObserver(function() {
+                  if (rafPending) return;
+                  rafPending = true;
+                  requestAnimationFrame(function() {
+                    rafPending = false;
+                    if (decorate()) {
+                      obs.disconnect();
+                      if (window.__soodohCwsObserver === obs) window.__soodohCwsObserver = null;
+                    }
+                  });
+                });
+                const root = document.body || document.documentElement;
+                if (root) {
+                  obs.observe(root, { childList: true, subtree: true });
+                  window.__soodohCwsObserver = obs;
+                  setTimeout(function() {
+                    obs.disconnect();
+                    if (window.__soodohCwsObserver === obs) window.__soodohCwsObserver = null;
+                  }, 8000);
+                }
               }
             })();
         """.trimIndent()
@@ -1079,6 +1141,9 @@ class SoodohTabSession(
                     val docUrl = runCatching { browser.url }.getOrNull().orEmpty()
                     if (docUrl.startsWith("http") && docUrl != lastThemeExtractionUrl) {
                         scheduleThemeColorExtraction(browser, allowNull = false)
+                    }
+                    if (docUrl.isNotEmpty()) {
+                        maybeInjectChromeWebStoreButton(browser, docUrl)
                     }
                     if (docUrl.isNotEmpty() && docUrl != lastCosmeticUrl) {
                         lastCosmeticUrl = docUrl
@@ -1775,7 +1840,6 @@ class SoodohTabSession(
             val ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$major.0.0.0 Safari/537.36"
             val meta = runCatching {
                 com.cefrium.CefriumUserAgentMetadata.Builder()
-                    .addBrand("Not;A=Brand", "99")
                     .addBrand("Google Chrome", major)
                     .addBrand("Chromium", major)
                     .setPlatform("Linux")
@@ -1807,32 +1871,13 @@ class SoodohTabSession(
             needsZoomReset = false
             lastDesktopOverrideApplied = true
         } else {
-            // Reduced Chrome Android UA + aligned Sec-CH-UA* / navigator.userAgentData metadata
-            // across normal and private tabs so sites see consistent Chrome Mobile headers and hints.
-            val mobileUa = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$major.0.0.0 Mobile Safari/537.36"
-            val mobileMeta = runCatching {
-                com.cefrium.CefriumUserAgentMetadata.Builder()
-                    .addBrand("Not;A=Brand", "99")
-                    .addBrand("Google Chrome", major)
-                    .addBrand("Chromium", major)
-                    .setPlatform("Android")
-                    .setPlatformVersion(formattedAndroidPlatformVersion())
-                    .setArchitecture("")
-                    .setBitness("")
-                    .setModel(android.os.Build.MODEL.orEmpty())
-                    .setMobile(true)
-                    .setFullVersion(crVer)
-                    .addFormFactor("Mobile")
-                    .build()
-            }.getOrNull()
-            runCatching {
-                if (mobileMeta != null) {
-                    b.setUserAgentOverride(mobileUa, mobileMeta)
-                } else {
-                    b.setUserAgentOverride(mobileUa)
+            // Use Chromium's native engineDefault() on mobile tabs so Sec-CH-UA,
+            // Sec-CH-UA-Full-Version-List (including spec-compliant GREASE full version),
+            // navigator.userAgentData, iframes, and Turnstile/challenge Web Workers stay 100% consistent.
+            if (lastDesktopOverrideApplied == true) {
+                runCatching {
+                    b.setUserAgentOverride("", com.cefrium.CefriumUserAgentMetadata.engineDefault())
                 }
-            }.onFailure {
-                runCatching { b.setUserAgentOverride("", com.cefrium.CefriumUserAgentMetadata.engineDefault()) }
             }
             runCatching {
                 wc?.navigationController?.setUseDesktopUserAgent(false, false, false)
@@ -2002,6 +2047,9 @@ class SoodohTabSession(
         attachedWebContents = null
         rootScrollActive = false
     }
+
+    internal fun hasScrollObserver(): Boolean =
+        attachedGestureListener != null && attachedWebContents != null
 
     /** True when the current webpage's root document has enough vertical scroll room to own the bottom bar. */
     internal fun isRootScrollable(minScrollPx: Int = 16): Boolean {

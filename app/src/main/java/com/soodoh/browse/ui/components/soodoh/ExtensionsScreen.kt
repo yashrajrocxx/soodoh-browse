@@ -1,17 +1,24 @@
 package com.soodoh.browse.ui.components.soodoh
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -21,6 +28,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -39,25 +47,23 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.width
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.soodoh.browse.engine.ExtensionUiItem
 import com.soodoh.browse.engine.ExtensionsManager
 import com.soodoh.browse.ui.components.SoodohIcon
 import com.soodoh.browse.ui.icons.PixelIcons
 import com.soodoh.browse.ui.motion.SoodohMotion
+import com.soodoh.browse.ui.motion.soodohPress
 import com.soodoh.browse.ui.theme.Soodoh
 import com.soodoh.browse.ui.theme.SoodohMetrics
 import com.soodoh.browse.ui.theme.SoodohType
@@ -65,12 +71,14 @@ import kotlinx.coroutines.delay
 
 /**
  * Full-screen Soodoh Extensions manager powered by Cefrium 0.24.1 Manifest V3 unpacked extensions.
- * Allows installing `.zip` or `.crx` archives, toggling extensions on/off, and removing them.
+ * Opens Chrome Web Store directly for one-tap "Add to Soodoh" installs, manages installed extensions,
+ * and supports local `.zip` / `.crx` archive installation from the bottom action bar.
  */
 @Composable
 fun ExtensionsScreen(
     visible: Boolean,
     onInstallArchiveClick: () -> Unit,
+    onOpenChromeWebStore: () -> Unit = {},
     onOpenExtensionPage: (url: String, title: String) -> Unit = { _, _ -> },
     onDismiss: () -> Unit,
 ) {
@@ -80,7 +88,6 @@ fun ExtensionsScreen(
     val supported by ExtensionsManager.supported.collectAsStateWithLifecycle()
     val busy by ExtensionsManager.isBusy.collectAsStateWithLifecycle()
     val statusMsg by ExtensionsManager.statusMessage.collectAsStateWithLifecycle()
-    var storeUrlInput by remember { mutableStateOf("") }
 
     LaunchedEffect(visible) {
         if (visible) {
@@ -110,6 +117,7 @@ fun ExtensionsScreen(
                 .navigationBarsPadding(),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
+            // Minimal, uncluttered header (no Install button here)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -126,32 +134,30 @@ fun ExtensionsScreen(
                     iconSize = 15.dp,
                     visualSize = 36.dp,
                 )
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                     BasicText(
                         text = "Extensions",
                         style = SoodohType.Heading.copy(color = colors.textDefault),
                     )
                     BasicText(
-                        text = if (supported) "Manifest V3 · ${extensions.size} installed" else "Initializing runtime",
+                        text = if (supported) {
+                            val countLabel = if (extensions.size == 1) "1 installed" else "${extensions.size} installed"
+                            "Manifest V3 · $countLabel"
+                        } else {
+                            "Initializing runtime"
+                        },
                         style = SoodohType.Caption.copy(color = colors.textMuted),
                     )
                 }
-                TactileLabelButton(
-                    label = if (busy) "Loading..." else "Install",
-                    leadingIcon = PixelIcons.Plus,
-                    variant = TactileButtonVariant.Primary,
-                    size = TactileButtonSize.Compact,
-                    enabled = !busy,
-                    onClick = onInstallArchiveClick,
-                )
             }
 
+            // Main scrollable content: status banner, Chrome Web Store launcher, installed list
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
                     .widthIn(max = 640.dp)
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    .padding(horizontal = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 if (!statusMsg.isNullOrBlank()) {
@@ -182,56 +188,10 @@ fun ExtensionsScreen(
                     }
                 }
 
-                val storeCardShape = remember { RoundedCornerShape(14.dp) }
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(storeCardShape)
-                        .background(colors.bgCard)
-                        .border(SoodohMetrics.HairlineThin, colors.borderDefault.copy(alpha = 0.65f), storeCardShape)
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    BasicText(
-                        text = "Install from Chrome Web Store",
-                        style = SoodohType.Label.copy(
-                            color = colors.textDefault,
-                            fontWeight = FontWeight.SemiBold,
-                        ),
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        SoodohInputField(
-                            value = storeUrlInput,
-                            placeholder = "Paste Web Store link or ID",
-                            onValueChange = { storeUrlInput = it },
-                            onImeAction = {
-                                if (storeUrlInput.isNotBlank() && !busy) {
-                                    ExtensionsManager.installFromChromeWebStore(context, storeUrlInput)
-                                    storeUrlInput = ""
-                                }
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                        TactileLabelButton(
-                            label = "Add",
-                            variant = TactileButtonVariant.Primary,
-                            size = TactileButtonSize.Compact,
-                            enabled = storeUrlInput.isNotBlank() && !busy,
-                            onClick = {
-                                ExtensionsManager.installFromChromeWebStore(context, storeUrlInput)
-                                storeUrlInput = ""
-                            },
-                        )
-                    }
-                    BasicText(
-                        text = "On mobile Chrome Web Store shows Added to Desktop. Open any extension page and tap Install extension in the 3-dot menu, or paste its link above.",
-                        style = SoodohType.Caption.copy(color = colors.textMuted),
-                    )
-                }
+                // Direct Chrome Web Store launcher card
+                ChromeWebStoreBannerCard(
+                    onClick = onOpenChromeWebStore,
+                )
 
                 if (extensions.isEmpty()) {
                     val emptyShape = remember { RoundedCornerShape(16.dp) }
@@ -241,9 +201,9 @@ fun ExtensionsScreen(
                             .clip(emptyShape)
                             .background(colors.bgCard)
                             .border(SoodohMetrics.HairlineThin, colors.borderDefault.copy(alpha = 0.65f), emptyShape)
-                            .padding(horizontal = 24.dp, vertical = 32.dp),
+                            .padding(horizontal = 24.dp, vertical = 34.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Box(
                             modifier = Modifier
@@ -260,6 +220,7 @@ fun ExtensionsScreen(
                                 modifier = Modifier.size(20.dp),
                             )
                         }
+                        Spacer(Modifier.height(2.dp))
                         BasicText(
                             text = "No extensions installed",
                             style = SoodohType.Body.copy(
@@ -268,25 +229,20 @@ fun ExtensionsScreen(
                             ),
                         )
                         BasicText(
-                            text = "Install Manifest V3 extensions from a .zip or .crx file, such as uBlock Origin Lite, SponsorBlock, or Dark Reader.",
-                            style = SoodohType.Caption.copy(color = colors.textMuted),
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        TactileLabelButton(
-                            label = "Choose .zip or .crx",
-                            leadingIcon = PixelIcons.Plus,
-                            variant = TactileButtonVariant.Soft,
-                            size = TactileButtonSize.Default,
-                            enabled = !busy,
-                            onClick = onInstallArchiveClick,
+                            text = "Browse the Chrome Web Store above or install a local .zip or .crx file below.",
+                            style = SoodohType.Caption.copy(
+                                color = colors.textMuted,
+                                textAlign = TextAlign.Center,
+                            ),
                         )
                     }
                 } else {
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(top = 2.dp, bottom = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        items(extensions, key = { it.id }) { ext ->
+                        items(extensions, key = { it.id }, contentType = { "extension" }) { ext ->
                             ExtensionCard(
                                 ext = ext,
                                 onOpenPopup = {
@@ -305,7 +261,157 @@ fun ExtensionsScreen(
                     }
                 }
             }
+
+            // Bottom pinned local archive installer (.zip / .crx)
+            LocalArchiveInstallBar(
+                busy = busy,
+                onClick = onInstallArchiveClick,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 640.dp)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+            )
         }
+    }
+}
+
+@Composable
+private fun ChromeWebStoreBannerCard(
+    onClick: () -> Unit,
+) {
+    val colors = Soodoh.colors
+    val cardShape = remember { RoundedCornerShape(16.dp) }
+    val iconShape = remember { RoundedCornerShape(11.dp) }
+    val interaction = remember { MutableInteractionSource() }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .soodohPress(interaction, targetScale = 0.985f)
+            .clip(cardShape)
+            .background(colors.bgCard)
+            .border(SoodohMetrics.HairlineThin, colors.borderDefault.copy(alpha = 0.7f), cardShape)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+            )
+            .padding(horizontal = 14.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(iconShape)
+                .background(colors.bgInputSoft)
+                .border(SoodohMetrics.HairlineThin, colors.borderDefault, iconShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            SoodohIcon(
+                imageVector = PixelIcons.Globe,
+                contentDescription = null,
+                tint = colors.textDefault,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            BasicText(
+                text = "Chrome Web Store",
+                style = SoodohType.Body.copy(
+                    color = colors.textDefault,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            BasicText(
+                text = "Browse extensions & tap Add to Soodoh",
+                style = SoodohType.Caption.copy(color = colors.textMuted),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(30.dp)
+                .clip(CircleShape)
+                .background(colors.bgInputSoft)
+                .border(SoodohMetrics.HairlineThin, colors.borderDefault, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            SoodohIcon(
+                imageVector = PixelIcons.ExternalLink,
+                contentDescription = "Open Chrome Web Store",
+                tint = colors.textSubtle,
+                modifier = Modifier.size(13.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun LocalArchiveInstallBar(
+    busy: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Soodoh.colors
+    val shape = remember { RoundedCornerShape(14.dp) }
+    val interaction = remember { MutableInteractionSource() }
+
+    Row(
+        modifier = modifier
+            .soodohPress(interaction, targetScale = 0.985f)
+            .clip(shape)
+            .background(colors.bgCard)
+            .border(SoodohMetrics.HairlineThin, colors.borderDefault, shape)
+            .clickable(
+                enabled = !busy,
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+            )
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(9.dp))
+                .background(colors.bgInputSoft)
+                .border(SoodohMetrics.HairlineThin, colors.borderDefault, RoundedCornerShape(9.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            SoodohIcon(
+                imageVector = PixelIcons.Plus,
+                contentDescription = null,
+                tint = if (busy) colors.textMuted else colors.textDefault,
+                modifier = Modifier.size(15.dp),
+            )
+        }
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            BasicText(
+                text = if (busy) "Installing archive..." else "Install from local file",
+                style = SoodohType.Label.copy(
+                    color = if (busy) colors.textMuted else colors.textDefault,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+            )
+            BasicText(
+                text = "Load an unpacked .zip or .crx extension",
+                style = SoodohType.Caption.copy(color = colors.textMuted),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        SoodohIcon(
+            imageVector = PixelIcons.ChevronRight,
+            contentDescription = null,
+            tint = colors.textMuted,
+            modifier = Modifier.size(14.dp),
+        )
     }
 }
 
@@ -343,10 +449,14 @@ private fun ExtensionCard(
             .fillMaxWidth()
             .clip(cardShape)
             .background(colors.bgCard)
-            .border(SoodohMetrics.HairlineThin, colors.borderDefault.copy(alpha = 0.65f), cardShape)
-            .clickable(enabled = ext.enabled && primaryPageUrl != null, onClick = onOpenPopup)
+            .border(
+                width = SoodohMetrics.HairlineThin,
+                color = if (confirmRemove) colors.danger.copy(alpha = 0.45f) else colors.borderDefault.copy(alpha = 0.65f),
+                shape = cardShape,
+            )
+            .clickable(enabled = !confirmRemove && ext.enabled && primaryPageUrl != null, onClick = onOpenPopup)
             .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -425,61 +535,136 @@ private fun ExtensionCard(
                 )
             }
         }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (ext.enabled && primaryPageUrl != null) {
-                TactileLabelButton(
-                    label = if (ext.popupUrl != null) "Open" else "Settings",
-                    variant = TactileButtonVariant.Soft,
-                    size = TactileButtonSize.Compact,
-                    onClick = onOpenPopup,
-                )
-            }
-            if (ext.enabled && ext.popupUrl != null && ext.optionsUrl != null) {
-                TactileIconButton(
-                    icon = PixelIcons.Settings,
-                    contentDescription = "Extension settings",
-                    variant = TactileButtonVariant.Soft,
-                    onClick = onOpenOptions,
-                    iconSize = 14.dp,
-                    visualSize = 32.dp,
-                )
-            }
-            TactileIconButton(
-                icon = PixelIcons.Pin,
-                contentDescription = if (ext.pinned) "Unpin extension" else "Pin to menu",
-                variant = if (ext.pinned) TactileButtonVariant.Primary else TactileButtonVariant.Soft,
-                onClick = onTogglePin,
-                iconSize = 14.dp,
-                visualSize = 32.dp,
-            )
-            Spacer(Modifier.weight(1f))
-            if (confirmRemove) {
-                TactileLabelButton(
-                    label = "Cancel",
-                    variant = TactileButtonVariant.Soft,
-                    size = TactileButtonSize.Compact,
-                    onClick = { confirmRemove = false },
-                )
-                TactileLabelButton(
-                    label = "Confirm",
-                    leadingIcon = PixelIcons.Trash,
-                    variant = TactileButtonVariant.Danger,
-                    size = TactileButtonSize.Compact,
-                    onClick = onRemove,
-                )
+
+        // Clean hairline separator between identity row and actions / delete confirmation
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(SoodohMetrics.HairlineThin)
+                .background(colors.borderDefault.copy(alpha = 0.55f)),
+        )
+
+        AnimatedContent(
+            targetState = confirmRemove,
+            transitionSpec = {
+                fadeIn(tween(140, easing = SoodohMotion.SheetEasing))
+                    .togetherWith(fadeOut(tween(100, easing = SoodohMotion.SheetEasing)))
+            },
+            label = "ext_actions_${ext.id}",
+        ) { confirming ->
+            if (confirming) {
+                // Dedicated full-width confirmation bar: two equal-width cleanly separated buttons
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    BasicText(
+                        text = "Remove ${ext.name} from Soodoh?",
+                        style = SoodohType.Caption.copy(
+                            color = colors.textSubtle,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val btnShape = remember { RoundedCornerShape(10.dp) }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(36.dp)
+                                .clip(btnShape)
+                                .background(colors.bgInputSoft)
+                                .border(SoodohMetrics.HairlineThin, colors.borderDefault, btnShape)
+                                .clickable { confirmRemove = false },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            BasicText(
+                                text = "Cancel",
+                                style = SoodohType.Caption.copy(
+                                    color = colors.textDefault,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 12.5.sp,
+                                ),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(36.dp)
+                                .clip(btnShape)
+                                .background(colors.danger)
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onRemove()
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                SoodohIcon(
+                                    imageVector = PixelIcons.Trash,
+                                    contentDescription = null,
+                                    tint = colors.onBrand,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                BasicText(
+                                    text = "Remove",
+                                    style = SoodohType.Caption.copy(
+                                        color = colors.onBrand,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 12.5.sp,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
             } else {
-                TactileIconButton(
-                    icon = PixelIcons.Trash,
-                    contentDescription = "Remove extension",
-                    variant = TactileButtonVariant.DangerSoft,
-                    onClick = { confirmRemove = true },
-                    iconSize = 14.dp,
-                    visualSize = 32.dp,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (ext.enabled && primaryPageUrl != null) {
+                        TactileLabelButton(
+                            label = if (ext.popupUrl != null) "Open" else "Settings",
+                            variant = TactileButtonVariant.Soft,
+                            size = TactileButtonSize.Compact,
+                            onClick = onOpenPopup,
+                        )
+                    }
+                    if (ext.enabled && ext.popupUrl != null && ext.optionsUrl != null) {
+                        TactileIconButton(
+                            icon = PixelIcons.Settings,
+                            contentDescription = "Extension settings",
+                            variant = TactileButtonVariant.Soft,
+                            onClick = onOpenOptions,
+                            iconSize = 14.dp,
+                            visualSize = 32.dp,
+                        )
+                    }
+                    TactileIconButton(
+                        icon = PixelIcons.Pin,
+                        contentDescription = if (ext.pinned) "Unpin extension" else "Pin to menu",
+                        variant = if (ext.pinned) TactileButtonVariant.Primary else TactileButtonVariant.Soft,
+                        onClick = onTogglePin,
+                        iconSize = 14.dp,
+                        visualSize = 32.dp,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    TactileIconButton(
+                        icon = PixelIcons.Trash,
+                        contentDescription = "Remove extension",
+                        variant = TactileButtonVariant.DangerSoft,
+                        onClick = { confirmRemove = true },
+                        iconSize = 14.dp,
+                        visualSize = 32.dp,
+                    )
+                }
             }
         }
     }

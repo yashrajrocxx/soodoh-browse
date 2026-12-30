@@ -6,10 +6,13 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -30,6 +33,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -38,7 +43,10 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -49,22 +57,38 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.soodoh.browse.state.BookmarkEntry
 import com.soodoh.browse.state.ClipboardHint
@@ -119,9 +143,11 @@ fun UrlBottomSheet(
     onSuggestionClick: (SearchSuggestion) -> Unit,
     onOpenUrl: (url: String, title: String?) -> Unit,
     onDismiss: () -> Unit,
+    openerFocusRequester: FocusRequester? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = Soodoh.colors
+    val reducedMotion = Soodoh.reducedMotion
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
     val dismissThresholdPx = with(density) { 64.dp.toPx() }
@@ -129,9 +155,12 @@ fun UrlBottomSheet(
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
     val dragOffsetY = remember { Animatable(0f) }
     var isDragging by remember { mutableStateOf(false) }
-    var rawDragY by remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    var rawDragY by remember { mutableFloatStateOf(0f) }
+    var wasVisible by remember { mutableStateOf(false) }
+    var keyboardSelectedIndex by remember { mutableIntStateOf(-1) }
 
     // Keep full TextFieldValue locally so we can select the entire URL on sheet open
     // without clobbering cursor placement while the user is typing.
@@ -146,21 +175,24 @@ fun UrlBottomSheet(
                 selection = TextRange(query.length),
             )
         }
+        keyboardSelectedIndex = -1
     }
 
     LaunchedEffect(visible) {
         if (visible) {
+            wasVisible = true
             copiedFeedback = false
             isDragging = false
             rawDragY = 0f
+            keyboardSelectedIndex = -1
             dragOffsetY.snapTo(0f)
             // Select the entire prefilled URL so typing immediately replaces it.
             fieldValue = TextFieldValue(
                 text = query,
                 selection = TextRange(0, query.length),
             )
-            delay(40L)
-            focusRequester.requestFocus()
+            delay(if (reducedMotion) 16L else 40L)
+            runCatching { focusRequester.requestFocus() }
             keyboard?.show()
             // Re-assert select-all right after IME focus settles on Android text views.
             if (query.isNotEmpty()) {
@@ -172,6 +204,11 @@ fun UrlBottomSheet(
             }
         } else {
             keyboard?.hide()
+            if (wasVisible && openerFocusRequester != null) {
+                wasVisible = false
+                delay(if (reducedMotion) 20L else 120L)
+                runCatching { openerFocusRequester.requestFocus() }
+            }
         }
     }
 
@@ -202,18 +239,42 @@ fun UrlBottomSheet(
 
     val showCurrentPageStrip = currentPageUrl.startsWith("http") && activeSiteChip == null
 
+    // Scroll-coupled active suggestion index (Arc Search 1575585293 pattern):
+    // When scrolling through suggestions, track the lead suggestion without moving the caret.
+    val scrollPreviewIndex by remember(uniqueSuggestions, fieldValue.text) {
+        derivedStateOf {
+            if (fieldValue.text.isBlank() || uniqueSuggestions.isEmpty()) {
+                -1
+            } else if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 12) {
+                listState.firstVisibleItemIndex.coerceIn(0, uniqueSuggestions.lastIndex)
+            } else {
+                -1
+            }
+        }
+    }
+    val activeSuggestionIndex = when {
+        keyboardSelectedIndex in uniqueSuggestions.indices -> keyboardSelectedIndex
+        scrollPreviewIndex in uniqueSuggestions.indices -> scrollPreviewIndex
+        else -> -1
+    }
+    val activePreviewSuggestion = uniqueSuggestions.getOrNull(activeSuggestionIndex)
+
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val dockedSheetHeight = (maxHeight * 0.42f).coerceIn(256.dp, 360.dp)
+        val dockedSheetHeightPx = with(density) { dockedSheetHeight.toPx() }.coerceAtLeast(1f)
+        val currentDragY = if (isDragging) rawDragY else dragOffsetY.value
+        val dragDismissFraction = (currentDragY / dockedSheetHeightPx).coerceIn(0f, 0.85f)
 
         AnimatedVisibility(
             visible = visible,
-            enter = SoodohMotion.BackdropEnter,
-            exit = SoodohMotion.BackdropExit,
+            enter = SoodohMotion.backdropEnter(reducedMotion),
+            exit = SoodohMotion.backdropExit(reducedMotion),
             modifier = Modifier.fillMaxSize(),
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .graphicsLayer { alpha = (1f - dragDismissFraction * 0.72f).coerceIn(0.15f, 1f) }
                     .background(colors.backdropScrim)
                     .then(
                         if (visible) {
@@ -231,8 +292,8 @@ fun UrlBottomSheet(
 
         AnimatedVisibility(
             visible = visible,
-            enter = SoodohMotion.SheetEnter,
-            exit = SoodohMotion.SheetExit,
+            enter = SoodohMotion.sheetEnter(reducedMotion),
+            exit = SoodohMotion.sheetExit(reducedMotion),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
@@ -251,7 +312,49 @@ fun UrlBottomSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(dockedSheetHeight)
-                    .graphicsLayer { translationY = if (isDragging) rawDragY else dragOffsetY.value }
+                    .focusGroup()
+                    .onPreviewKeyEvent { event ->
+                        if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        when (event.key) {
+                            Key.Escape -> {
+                                onDismiss()
+                                true
+                            }
+                            Key.DirectionDown -> {
+                                if (fieldValue.text.isNotBlank() && uniqueSuggestions.isNotEmpty()) {
+                                    val next = (keyboardSelectedIndex + 1).coerceAtMost(uniqueSuggestions.lastIndex)
+                                    keyboardSelectedIndex = next
+                                    scope.launch { listState.animateScrollToItem(next) }
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            Key.DirectionUp -> {
+                                if (keyboardSelectedIndex >= 0) {
+                                    val prev = keyboardSelectedIndex - 1
+                                    keyboardSelectedIndex = prev
+                                    if (prev >= 0) {
+                                        scope.launch { listState.animateScrollToItem(prev) }
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            Key.Enter, Key.NumPadEnter -> {
+                                val picked = uniqueSuggestions.getOrNull(keyboardSelectedIndex)
+                                if (picked != null) {
+                                    onSuggestionClick(picked)
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            else -> false
+                        }
+                    }
+                    .graphicsLayer { translationY = currentDragY }
                     .shadow(
                         elevation = 24.dp,
                         shape = sheetShape,
@@ -261,7 +364,7 @@ fun UrlBottomSheet(
                     .clip(sheetShape)
                     .background(colors.bgMenu)
                     .border(SoodohMetrics.Hairline, colors.borderDefault, sheetShape)
-                    .pointerInput(Unit) {
+                    .pointerInput(reducedMotion) {
                         val vt = VelocityTracker()
                         detectVerticalDragGestures(
                             onDragStart = {
@@ -280,7 +383,7 @@ fun UrlBottomSheet(
                                     if (shouldDismiss) {
                                         onDismiss()
                                     } else {
-                                        dragOffsetY.animateTo(0f, SoodohMotion.snappySpring())
+                                        dragOffsetY.animateTo(0f, SoodohMotion.settleFloat(reducedMotion))
                                     }
                                 }
                             },
@@ -289,7 +392,7 @@ fun UrlBottomSheet(
                                 scope.launch {
                                     dragOffsetY.snapTo(y)
                                     isDragging = false
-                                    dragOffsetY.animateTo(0f, SoodohMotion.snappySpring())
+                                    dragOffsetY.animateTo(0f, SoodohMotion.settleFloat(reducedMotion))
                                 }
                             },
                             onVerticalDrag = { change, amount ->
@@ -507,7 +610,94 @@ fun UrlBottomSheet(
                     )
                 }
 
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(8.dp))
+
+                // Anchored scroll/keyboard autocomplete morph preview (Arc Search 1575585293):
+                // Keeps typed prefix anchored while smoothly transitioning the changing suffix.
+                AnimatedVisibility(
+                    visible = activePreviewSuggestion != null,
+                    enter = if (reducedMotion) fadeIn(tween(75)) else fadeIn(tween(120)) + slideInVertically(tween(140)) { -it / 3 },
+                    exit = if (reducedMotion) fadeOut(tween(60)) else fadeOut(tween(90)) + slideOutVertically(tween(100)) { -it / 3 },
+                ) {
+                    activePreviewSuggestion?.let { preview ->
+                        val previewShape = remember { RoundedCornerShape(8.dp) }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp)
+                                .padding(bottom = 6.dp)
+                                .clip(previewShape)
+                                .background(colors.bgInputSoft)
+                                .border(SoodohMetrics.HairlineThin, colors.brand500.copy(alpha = 0.35f), previewShape)
+                                .clickable { onSuggestionClick(preview) }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                .testTag("url_scroll_morph_preview"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            SoodohIcon(
+                                imageVector = PixelIcons.ArrowRight,
+                                contentDescription = null,
+                                tint = colors.brand500,
+                                modifier = Modifier.size(11.dp),
+                            )
+                            AnimatedContent(
+                                targetState = preview.title,
+                                transitionSpec = {
+                                    if (reducedMotion) {
+                                        fadeIn(tween(70)) togetherWith fadeOut(tween(55))
+                                    } else {
+                                        (fadeIn(tween(130, easing = SoodohMotion.SheetEasing)) +
+                                            slideInVertically(tween(140, easing = SoodohMotion.SheetEasing)) { it / 3 })
+                                            .togetherWith(
+                                                fadeOut(tween(90, easing = SoodohMotion.SheetEasing)) +
+                                                    slideOutVertically(tween(100, easing = SoodohMotion.SheetEasing)) { -it / 3 },
+                                            )
+                                    }
+                                },
+                                label = "scroll_morph_title",
+                                modifier = Modifier.weight(1f),
+                            ) { targetTitle ->
+                                val typed = fieldValue.text.trim()
+                                val annotated = remember(targetTitle, typed, colors) {
+                                    buildAnnotatedString {
+                                        if (typed.isNotEmpty() && targetTitle.startsWith(typed, ignoreCase = true)) {
+                                            withStyle(SpanStyle(color = colors.textSubtle, fontWeight = FontWeight.Normal)) {
+                                                append(targetTitle.substring(0, typed.length))
+                                            }
+                                            withStyle(SpanStyle(color = colors.textDefault, fontWeight = FontWeight.SemiBold)) {
+                                                append(targetTitle.substring(typed.length))
+                                            }
+                                        } else {
+                                            withStyle(SpanStyle(color = colors.textDefault, fontWeight = FontWeight.Medium)) {
+                                                append(targetTitle)
+                                            }
+                                        }
+                                    }
+                                }
+                                BasicText(
+                                    text = annotated,
+                                    style = SoodohType.Caption,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            val cleanPreviewDomain = preview.domainForFavicon
+                                ?.removePrefix("www.")
+                                ?.takeIf { dom ->
+                                    dom.isNotBlank() &&
+                                        !dom.equals(preview.title.removePrefix("www."), ignoreCase = true)
+                                }
+                            if (cleanPreviewDomain != null) {
+                                BasicText(
+                                    text = cleanPreviewDomain,
+                                    style = SoodohType.Caption.copy(color = colors.textMuted),
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
 
                 Box(
                     modifier = Modifier
@@ -517,10 +707,60 @@ fun UrlBottomSheet(
                         .background(colors.borderDefault),
                 )
 
+                val listDismissConnection = remember(dismissThresholdPx, flingDismissVelocityPx, reducedMotion) {
+                    object : NestedScrollConnection {
+                        override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                            if (source != NestedScrollSource.UserInput) return Offset.Zero
+                            // If already dragging the sheet down, let upward drag pull it back up first.
+                            if (rawDragY > 0f && available.y < 0f) {
+                                val next = (rawDragY + available.y).coerceAtLeast(0f)
+                                val consumedY = next - rawDragY
+                                rawDragY = next
+                                isDragging = next > 0f
+                                return Offset(0f, consumedY)
+                            }
+                            return Offset.Zero
+                        }
+
+                        override fun onPostScroll(
+                            consumed: Offset,
+                            available: Offset,
+                            source: NestedScrollSource,
+                        ): Offset {
+                            if (source != NestedScrollSource.UserInput) return Offset.Zero
+                            val atTop = listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
+                            if (available.y > 0f && atTop) {
+                                isDragging = true
+                                rawDragY = (rawDragY + available.y).coerceAtLeast(0f)
+                                return Offset(0f, available.y)
+                            }
+                            return Offset.Zero
+                        }
+
+                        override suspend fun onPreFling(available: Velocity): Velocity {
+                            if (!isDragging && rawDragY <= 0f) return Velocity.Zero
+                            val y = rawDragY
+                            val vy = available.y
+                            val shouldDismiss = y > dismissThresholdPx || (vy > flingDismissVelocityPx && y > 12f)
+                            dragOffsetY.snapTo(y)
+                            isDragging = false
+                            rawDragY = 0f
+                            if (shouldDismiss) {
+                                onDismiss()
+                            } else {
+                                dragOffsetY.animateTo(0f, SoodohMotion.settleFloat(reducedMotion))
+                            }
+                            return available
+                        }
+                    }
+                }
+
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f),
+                        .weight(1f)
+                        .nestedScroll(listDismissConnection),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
@@ -551,14 +791,19 @@ fun UrlBottomSheet(
                     }
 
                     if (fieldValue.text.isNotBlank() && uniqueSuggestions.isNotEmpty()) {
-                        items(uniqueSuggestions, key = { "sug_${it.id}" }) { s ->
+                        itemsIndexed(uniqueSuggestions, key = { _, it -> "sug_${it.id}" }, contentType = { _, _ -> "suggestion" }) { index, s ->
+                            val isActiveRow = index == activeSuggestionIndex
                             ArcSheetRow(
                                 title = s.title,
                                 subtitle = s.subtitle,
                                 domainForFavicon = s.domainForFavicon,
                                 leadingIcon = PixelIcons.Search,
+                                highlight = isActiveRow,
+                                selected = isActiveRow,
                                 onClick = { onSuggestionClick(s) },
-                                modifier = Modifier.animateItem(placementSpec = SoodohMotion.snappySpring()),
+                                modifier = Modifier.then(
+                                    if (reducedMotion) Modifier else Modifier.animateItem(placementSpec = SoodohMotion.snappySpring()),
+                                ),
                             )
                         }
                     } else {
@@ -566,7 +811,7 @@ fun UrlBottomSheet(
                             item(key = "hdr_recent") {
                                 SectionHint("Recent")
                             }
-                            items(uniqueRecent, key = { "hist_${it.id}" }) { h ->
+                            items(uniqueRecent, key = { "hist_${it.id}" }, contentType = { "history" }) { h ->
                                 ArcSheetRow(
                                     title = h.title,
                                     subtitle = h.domain,
@@ -581,7 +826,7 @@ fun UrlBottomSheet(
                             item(key = "hdr_saved") {
                                 SectionHint("Bookmarks")
                             }
-                            items(uniqueBookmarks, key = { "bm_${it.id}" }) { bm ->
+                            items(uniqueBookmarks, key = { "bm_${it.id}" }, contentType = { "bookmark" }) { bm ->
                                 ArcSheetRow(
                                     title = bm.title,
                                     subtitle = bm.domain,
@@ -662,6 +907,7 @@ private fun ArcSheetRow(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     highlight: Boolean = false,
+    selected: Boolean = false,
 ) {
     val colors = Soodoh.colors
     val interaction = remember { MutableInteractionSource() }
@@ -674,6 +920,17 @@ private fun ArcSheetRow(
             .soodohPress(interaction, targetScale = 0.985f)
             .clip(rowShape)
             .background(bg)
+            .then(
+                if (selected) {
+                    Modifier.border(SoodohMetrics.Hairline, colors.brand500.copy(alpha = 0.45f), rowShape)
+                } else {
+                    Modifier
+                },
+            )
+            .semantics {
+                this.selected = selected
+                contentDescription = if (subtitle.isNullOrBlank()) title else "$title, $subtitle"
+            }
             .clickable(
                 interactionSource = interaction,
                 indication = null,

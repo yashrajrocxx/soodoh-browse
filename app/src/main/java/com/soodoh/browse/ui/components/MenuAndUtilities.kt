@@ -592,7 +592,7 @@ private fun BookmarksPanel(
                                     onClick = { formFolderId = null },
                                 )
                             }
-                            items(folders, key = { "bmf_chip_${it.id}" }) { f ->
+                            items(folders, key = { "bmf_chip_${it.id}" }, contentType = { "folder_chip" }) { f ->
                                 FolderChoiceChip(
                                     label = f.name,
                                     selected = formFolderId == f.id,
@@ -693,7 +693,7 @@ private fun BookmarksPanel(
                         .padding(horizontal = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    items(visibleBookmarks, key = { it.id }) { bm ->
+                    items(visibleBookmarks, key = { it.id }, contentType = { "bookmark_row" }) { bm ->
                         UtilityListRow(
                             title = bm.title,
                             subtitle = bm.domain,
@@ -884,7 +884,7 @@ private fun HistoryPanel(
                         modifier = Modifier.padding(start = 10.dp, top = 8.dp, bottom = 2.dp),
                     )
                 }
-                items(entries, key = { it.id }) { h ->
+                items(entries, key = { it.id }, contentType = { "history_row" }) { h ->
                     UtilityListRow(
                         title = h.title,
                         subtitle = "${h.domain} · ${formatRelative(h.visitedTimestampMs)}",
@@ -970,7 +970,7 @@ private fun DownloadsPanel(
                 .padding(horizontal = 4.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            items(managed, key = { "m_${it.id}" }) { item ->
+            items(managed, key = { "m_${it.id}" }, contentType = { "managed_download" }) { item ->
                 ManagedDownloadCard(
                     item = item,
                     onPause = { SoodohDownloadManager.pause(item.id) },
@@ -990,7 +990,7 @@ private fun DownloadsPanel(
                     },
                 )
             }
-            items(visibleLegacy, key = { "l_${it.id}" }) { d ->
+            items(visibleLegacy, key = { "l_${it.id}" }, contentType = { "legacy_download" }) { d ->
                 UtilityListRow(
                     title = d.fileName,
                     subtitle = "${d.sourceDomain} · ${d.sizeLabel} · ${d.statusLabel}",
@@ -1316,7 +1316,7 @@ private fun ArchivePanel(
                 .padding(horizontal = 4.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            items(archivedTabs, key = { it.id }) { t ->
+            items(archivedTabs, key = { it.id }, contentType = { "archived_tab" }) { t ->
                 UtilityListRow(
                     title = t.title,
                     subtitle = "${t.domain} · ${formatRelative(t.lastActiveTimestampMs)}",
@@ -1437,7 +1437,7 @@ private fun SpeedDialsPanel(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 modifier = Modifier.padding(horizontal = 2.dp),
                             ) {
-                                itemsIndexed(folders, key = { _, f -> "sd_qa_${f.id}" }) { idx, f ->
+                                itemsIndexed(folders, key = { _, f -> "sd_qa_${f.id}" }, contentType = { _, _ -> "sd_folder_chip" }) { idx, f ->
                                     val alreadyIn = f.sites.any { it.url == currentPageUrl }
                                     FolderChoiceChip(
                                         label = if (alreadyIn) "${f.name} (saved)" else f.name,
@@ -1517,7 +1517,7 @@ private fun SpeedDialsPanel(
                             .padding(horizontal = 4.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        items(currentFolder.sites, key = { it.id }) { pin ->
+                        items(currentFolder.sites, key = { it.id }, contentType = { "sd_pin_row" }) { pin ->
                             UtilityListRow(
                                 title = pin.name,
                                 subtitle = pin.domain,
@@ -1670,7 +1670,7 @@ private fun PinCustomizerPanel(
                     ),
                 )
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(folders, key = { "mv_${it.id}" }) { f ->
+                    items(folders, key = { "mv_${it.id}" }, contentType = { "move_folder_row" }) { f ->
                         val isCurrent = f.id == activeFolderId
                         Box(
                             modifier = Modifier

@@ -43,6 +43,7 @@ enum class SpeedDialLayout(val label: String) {
 enum class HomeWidgetType(val label: String) {
     AD_BLOCK_STATS("Ad shield"),
     CLOCK("Clock"),
+    CALENDAR("Calendar"),
 }
 
 enum class HomeWidgetSize(val label: String, val spanCols: Int, val spanRows: Int) {
@@ -260,6 +261,7 @@ data class BrowserSettings(
     val speedDialLayout: SpeedDialLayout = SpeedDialLayout.GRID,
     val speedDialColumns: Int = 4,
     val showSpeedDialTitles: Boolean = true,
+    val widgetGradientsEnabled: Boolean = true,
 )
 
 @Immutable

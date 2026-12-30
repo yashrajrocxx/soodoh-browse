@@ -1659,6 +1659,11 @@ class BrowserStore(
         persist()
     }
 
+    fun setWidgetGradientsEnabled(enabled: Boolean) {
+        _state.update { it.copy(settings = it.settings.copy(widgetGradientsEnabled = enabled)) }
+        persist()
+    }
+
     // ---------------- Debounced Off-Main-Thread Local Persistence ----------------
     private fun persist() {
         val snapshot = _state.value
@@ -1805,7 +1810,8 @@ class BrowserStore(
                     .put("homepageWallpaperPhoto", s.settings.homepageWallpaperPhotoPath)
                     .put("speedDialLayout", s.settings.speedDialLayout.name)
                     .put("speedDialColumns", s.settings.speedDialColumns)
-                    .put("showSpeedDialTitles", s.settings.showSpeedDialTitles),
+                    .put("showSpeedDialTitles", s.settings.showSpeedDialTitles)
+                    .put("widgetGradientsEnabled", s.settings.widgetGradientsEnabled),
             )
             prefs.edit().putString("payload", root.toString()).apply()
         }
@@ -1840,6 +1846,7 @@ class BrowserStore(
                 speedDialLayout = enumOrDefault(settingsObj?.optString("speedDialLayout"), SpeedDialLayout.GRID),
                 speedDialColumns = (settingsObj?.optInt("speedDialColumns", 4) ?: 4).coerceIn(3, 5),
                 showSpeedDialTitles = settingsObj?.optBoolean("showSpeedDialTitles", true) ?: true,
+                widgetGradientsEnabled = settingsObj?.optBoolean("widgetGradientsEnabled", true) ?: true,
             )
             BrowserState(
                 tabs = tabs,

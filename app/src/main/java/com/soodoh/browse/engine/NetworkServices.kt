@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -112,7 +113,7 @@ object FaviconCache {
         val clean = extractCleanHost(domain).lowercase()
         if (clean.isEmpty() || bitmap.isRecycled) return
         synchronized(cache) { cache.put(clean, bitmap) }
-        _version.value = _version.value + 1
+        _version.update { it + 1 }
         SoodohEngine.ioScope.launch {
             saveToDisk(clean, bitmap)
         }
@@ -133,7 +134,7 @@ object FaviconCache {
                 }
             }
             if (loadedAny) {
-                _version.value = _version.value + 1
+                _version.update { it + 1 }
             }
         }
     }
@@ -144,7 +145,7 @@ object FaviconCache {
 
     fun clearAll() {
         synchronized(cache) { cache.evictAll() }
-        _version.value = _version.value + 1
+        _version.update { it + 1 }
         SoodohEngine.ioScope.launch {
             runCatching {
                 diskDir?.listFiles()?.forEach { it.delete() }
@@ -166,7 +167,7 @@ object FaviconCache {
                 // 1. Check disk cache first (instant across app restarts).
                 readFromDisk(clean)?.let { cachedBmp ->
                     synchronized(cache) { cache.put(clean, cachedBmp) }
-                    _version.value = _version.value + 1
+                    _version.update { it + 1 }
                     return@withContext cachedBmp
                 }
 
@@ -183,7 +184,7 @@ object FaviconCache {
                         if (bmp != null) {
                             synchronized(cache) { cache.put(clean, bmp) }
                             saveToDisk(clean, bmp)
-                            _version.value = _version.value + 1
+                            _version.update { it + 1 }
                             bmp
                         } else null
                     } else null

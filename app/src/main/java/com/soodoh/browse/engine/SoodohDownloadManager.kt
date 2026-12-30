@@ -10,6 +10,7 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.webkit.MimeTypeMap
 import android.widget.Toast
+import androidx.compose.runtime.Immutable
 import androidx.core.content.FileProvider
 import com.cefrium.Cefrium
 import com.cefrium.CefriumBrowser
@@ -34,6 +35,7 @@ enum class DownloadStatus {
     CANCELED,
 }
 
+@Immutable
 data class ManagedDownload(
     val id: String,
     val fileName: String,
