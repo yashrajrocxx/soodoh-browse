@@ -173,7 +173,7 @@ adb install -r app/build/outputs/apk/release/app-release.apk
 
 ## Releases
 
-Prebuilt `arm64-v8a` beta APKs are published on [GitHub Releases](https://github.com/yashrajrocxx/soodoh-browse/releases).
+Prebuilt `arm64-v8a` beta APKs are published on [GitHub Releases](https://github.com/yashrajrocxx/cohra-browser/releases).
 
 ## Credits & Thanks
 
