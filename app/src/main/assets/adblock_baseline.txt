@@ -1,5 +1,5 @@
 [Adblock Plus 2.0]
-! Title: Soodoh Baseline Shields
+! Title: Cohra Baseline Shields
 ! Description: Fast offline baseline network & cosmetic rules loaded before full filter lists finish downloading.
 
 ! Major ad networks

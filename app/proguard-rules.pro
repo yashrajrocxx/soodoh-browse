@@ -5,6 +5,7 @@
 -keep class com.cefrium.** { *; }
 -keep class org.chromium.base.CommandLine { *; }
 -keep class org.chromium.cc.mojom.RootScrollOffsetUpdateFrequency { *; }
+-keep class org.chromium.chrome.browser.WarmupManager { *; }
 -keep class org.chromium.chrome.browser.prefetch.settings.PreloadPagesSettingsBridge { *; }
 -keep class org.chromium.chrome.browser.profiles.Profile { *; }
 -keep class org.chromium.chrome.browser.profiles.ProfileManager { *; }
@@ -17,16 +18,21 @@
 -keep class org.chromium.content_public.browser.NavigationController { *; }
 -keep class org.chromium.content_public.browser.RenderCoordinates { *; }
 -keep class org.chromium.content_public.browser.WebContents { *; }
+
+# Keep AndroidX Credential Manager & Chromium WebAuthn / AutofillProvider bridges
+# so passkeys (navigator.credentials) and third-party password managers work in release builds.
+-keep class androidx.credentials.** { *; }
+-keep class org.chromium.components.webauthn.** { *; }
+-keep class org.chromium.components.autofill.AutofillProvider { *; }
+-keep class org.chromium.components.autofill.AutofillManagerWrapper { *; }
+-keep class org.chromium.components.embedder_support.view.ContentViewRenderView { *; }
 -keep class org.chromium.ui.OverscrollAction { *; }
 -keep class org.chromium.ui.OverscrollRefreshHandler { *; }
 -dontwarn com.cefrium.**
 -dontwarn org.chromium.**
 
 # Keep native adblock-rust JNI bridge exact class and native method names
--keep class com.soodoh.browse.engine.RustAdBlockNative { *; }
-
-# Keep Soodoh engine public API surface readable while letting R8 optimize internals
--keep,allowshrinking,allowoptimization class com.soodoh.browse.engine.** { *; }
+-keep class com.cohra.browser.engine.RustAdBlockNative { *; }
 
 # Strip debug & verbose logging in release builds
 -assumenosideeffects class android.util.Log {

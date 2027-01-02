@@ -1,4 +1,4 @@
-soodoh-browse — Open Source & Engine Notices
+cohra — Open Source & Engine Notices
 ============================================
 
 1. Cefrium Android SDK (com.cefrium:cefrium-sdk-core / cefrium-native-codecs / cefrium-gms)

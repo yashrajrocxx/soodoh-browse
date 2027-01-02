@@ -6,7 +6,7 @@
     pure <strong>Jetpack Compose</strong> UI, and native Rust <strong>adblock-rust</strong> content blocking.
   </p>
   <p>
-    <strong>v0.6-beta</strong> &middot; Android 10+ (<code>arm64-v8a</code>) &middot; Chromium 158 + Rust Shields
+    <strong>v0.7-beta</strong> &middot; Android 10+ (<code>arm64-v8a</code>) &middot; Chromium 158 + Rust Shields
   </p>
 </div>
 
@@ -16,7 +16,23 @@
 
 `soodoh-browse` embeds a **full Chromium 158 rendering engine** through **Cefrium 0.24.1** (`minSdk 29`, `targetSdk 37`, `arm64-v8a`), paired with a pure Jetpack Compose interface (zero Material3 overhead) and native Rust content blocking via `adblock-rust` `0.14.0`.
 
-## What's New in v0.6-beta
+## What's New in v0.7-beta
+
+### Cohra Mascot Icons & Adaptive Pixel Widgets
+* Added 3 new **Mascot launcher icon** options (**Mascot Dark**, **Mascot Brand**, **Mascot Light**) with full Android adaptive safe-zone geometry and Material You monochrome icon support (12-icon 4×3 picker grid).
+* Redesigned all 3 Home widgets (**Ad shield**, **Digital clock**, **Calendar**) across all sizes (**Compact**, **Square**, **Wide** — 9 adaptive layouts) on clean paper/obsidian surfaces with crisp pixel-snapped mascots, a flat-top `11×12` tactical shield, time-of-day skies (Morning/Day/Evening/Night with sun/moon & twinkling stars), tear-off calendar pegs, weekend sparkles, and exact next-midnight wakeups.
+* Removed wasted off-screen animations, deduplicated lifecycle observers, hoisted shapes/labels, and optimized dark-mode contrast.
+
+### Redesigned Internal Pages (`/info` & `/offline`)
+* Larger, smoother, battery-safe animated `12×10` pixel mascot (tap-to-hop physics, double-blink, subtle gaze, stepped signal bars on `/offline`, pauses when hidden, respects reduced motion) with minimal duplicate-free layouts.
+
+### Engine Speed, Preloading Fixes & ART Baseline Profile
+* Fixed `PrefService.hasPrefPath` skipping default-valued Chromium prefs on cold start (`async_dns.enabled`, `net.network_prediction_options`, `worker.service_worker_auto_preload_enabled`, `safebrowsing.enabled`/`enhanced`) and persisted **Preload Pages** / **Safe Browsing** choices reliably across restarts via `.commit()`.
+* Removed non-existent Chromium 158 flags and enabled verified-present switches/features (`ignore-gpu-blocklist`, `CacheControlNoStoreEnterBackForwardCache`, `Prerender2FallbackPrefetchSpecRules`, `Prerender2WarmUpCompositor`, `PreconnectFromKeyedService`, `PrewarmDefaultSearchEngine`, `HttpDiskCachePrewarming`, `HappyEyeballsV3`, `UseDnsHttpsSvcb`, `CompressionDictionaryTransport`, and `SpareRendererForSitePerProcess` on 4 GB+ devices) plus `WarmupManager` preconnect predictor warm-up.
+* Reduced per-request allocations in `AdBlockFilterManager.isChallengeInfrastructure`.
+* Generated fresh real-device **ART Baseline & Startup Profiles** (`22,104` rules each) on Android 17, baked directly into `assets/dexopt/baseline.prof` for faster cold starts on all Android devices.
+
+### Previous (v0.6-beta)
 
 ### Pixel-Minimalism Home Widgets & Calendar
 * Redesigned **Digital clock** and **Ad shield** widgets across all three sizes (**Compact**, **Square**, **Wide**) with a custom 5×7 dot-matrix renderer, monospace micro-labels, and layered warm accent atmospheric gradients.
@@ -146,4 +162,4 @@ Prebuilt `arm64-v8a` beta APKs are published on [GitHub Releases](https://github
 
 ## Versioning & License
 
-`soodoh-browse` is currently in active beta (`v0.6-beta`).
+`cohra` is currently in active beta (`v0.7-beta`).

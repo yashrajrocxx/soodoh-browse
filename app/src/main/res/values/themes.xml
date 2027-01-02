@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.Soodoh" parent="android:Theme.DeviceDefault.NoActionBar">
+    <style name="Theme.Cohra" parent="android:Theme.DeviceDefault.NoActionBar">
         <item name="android:windowBackground">#F1F1EE</item>
         <item name="android:colorBackground">#F1F1EE</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
@@ -8,7 +8,7 @@
     </style>
 
     <!-- Translucent in-task Custom Tab theme so host apps remain visible behind partial sheets -->
-    <style name="Theme.Soodoh.CustomTab" parent="android:Theme.DeviceDefault.NoActionBar">
+    <style name="Theme.Cohra.CustomTab" parent="android:Theme.DeviceDefault.NoActionBar">
         <item name="android:windowIsTranslucent">true</item>
         <item name="android:windowBackground">@android:color/transparent</item>
         <item name="android:colorBackgroundCacheHint">@null</item>

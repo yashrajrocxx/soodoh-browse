@@ -1,0 +1,37 @@
+# Cohra ART Baseline Profile (HRF wildcards expanded by AGP expandReleaseArtProfileWildcards)
+# Pre-compiles cold-start, Compose Speed Dial Home, tab bar, bottom bar, and engine init paths.
+
+HSPLcom/cohra/browser/CohraApplication;->**(**)**
+Lcom/cohra/browser/CohraApplication;
+HSPLcom/cohra/browser/MainActivity**;->**(**)**
+Lcom/cohra/browser/MainActivity**;
+HSPLcom/cohra/browser/LinkViewerActivity**;->**(**)**
+Lcom/cohra/browser/LinkViewerActivity**;
+
+# State & theme hot paths (Frame 1 Speed Dial rendering)
+HSPLcom/cohra/browser/state/**;->**(**)**
+Lcom/cohra/browser/state/**;
+HSPLcom/cohra/browser/ui/theme/**;->**(**)**
+Lcom/cohra/browser/ui/theme/**;
+HSPLcom/cohra/browser/ui/motion/**;->**(**)**
+Lcom/cohra/browser/ui/motion/**;
+HSPLcom/cohra/browser/ui/icons/**;->**(**)**
+Lcom/cohra/browser/ui/icons/**;
+HSPLcom/cohra/browser/ui/components/**;->**(**)**
+Lcom/cohra/browser/ui/components/**;
+
+# Engine startup, preferences, tab pool & native adblock bridge
+HSPLcom/cohra/browser/engine/CohraEngine**;->**(**)**
+Lcom/cohra/browser/engine/CohraEngine**;
+HSPLcom/cohra/browser/engine/CohraPreferences**;->**(**)**
+Lcom/cohra/browser/engine/CohraPreferences**;
+HSPLcom/cohra/browser/engine/CefriumTabPool**;->**(**)**
+Lcom/cohra/browser/engine/CefriumTabPool**;
+HSPLcom/cohra/browser/engine/CohraTabSession**;->**(**)**
+Lcom/cohra/browser/engine/CohraTabSession**;
+HSPLcom/cohra/browser/engine/AdBlockFilterManager**;->**(**)**
+Lcom/cohra/browser/engine/AdBlockFilterManager**;
+HSPLcom/cohra/browser/engine/RustAdBlockNative**;->**(**)**
+Lcom/cohra/browser/engine/RustAdBlockNative**;
+HSPLcom/cohra/browser/engine/FaviconCache**;->**(**)**
+Lcom/cohra/browser/engine/FaviconCache**;

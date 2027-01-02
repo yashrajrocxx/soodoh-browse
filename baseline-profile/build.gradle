@@ -4,7 +4,7 @@ plugins {
 }
 
 android {
-    namespace = 'com.soodoh.browse.baselineprofile'
+    namespace = 'com.cohra.browser.baselineprofile'
     compileSdk {
         version = release(37) {
             minorApiLevel = 2

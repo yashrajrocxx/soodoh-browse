@@ -86,7 +86,7 @@ struct CosmeticResourcesPayload {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_soodoh_browse_engine_RustAdBlockNative_nativeVersion(
+pub extern "system" fn Java_com_cohra_browser_engine_RustAdBlockNative_nativeVersion(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jstring {
@@ -94,7 +94,7 @@ pub extern "system" fn Java_com_soodoh_browse_engine_RustAdBlockNative_nativeVer
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_soodoh_browse_engine_RustAdBlockNative_nativeIsReady(
+pub extern "system" fn Java_com_cohra_browser_engine_RustAdBlockNative_nativeIsReady(
     _env: JNIEnv,
     _class: JClass,
 ) -> jboolean {
@@ -109,7 +109,7 @@ pub extern "system" fn Java_com_soodoh_browse_engine_RustAdBlockNative_nativeIsR
 /// installs the new immutable `Engine` atomically, and returns the serialized byte size (>0)
 /// or a negative value on failure. If `outPath` is non-empty, writes a `.dat` cache file atomically.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_soodoh_browse_engine_RustAdBlockNative_nativeCompileListsJson(
+pub extern "system" fn Java_com_cohra_browser_engine_RustAdBlockNative_nativeCompileListsJson(
     mut env: JNIEnv,
     _class: JClass,
     lists_json: JString,
@@ -140,7 +140,7 @@ pub extern "system" fn Java_com_soodoh_browse_engine_RustAdBlockNative_nativeCom
 
 /// Compiles a single raw ABP/uBO filter text directly into the active engine (fast baseline init).
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_soodoh_browse_engine_RustAdBlockNative_nativeInstallFromText(
+pub extern "system" fn Java_com_cohra_browser_engine_RustAdBlockNative_nativeInstallFromText(
     mut env: JNIEnv,
     _class: JClass,
     rules_text: JString,
@@ -156,7 +156,7 @@ pub extern "system" fn Java_com_soodoh_browse_engine_RustAdBlockNative_nativeIns
 /// Deserializes a previously serialized `.dat` cache file (verified with SeaHash checksum)
 /// using zero-copy ownership and installs it atomically.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_soodoh_browse_engine_RustAdBlockNative_nativeLoadFromFile(
+pub extern "system" fn Java_com_cohra_browser_engine_RustAdBlockNative_nativeLoadFromFile(
     mut env: JNIEnv,
     _class: JClass,
     dat_path: JString,
@@ -183,7 +183,7 @@ pub extern "system" fn Java_com_soodoh_browse_engine_RustAdBlockNative_nativeLoa
 /// - `"B"` if blocked
 /// - `"R:<url>"` if `$removeparam` produced a rewritten URL
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_soodoh_browse_engine_RustAdBlockNative_nativeCheckNetwork(
+pub extern "system" fn Java_com_cohra_browser_engine_RustAdBlockNative_nativeCheckNetwork(
     mut env: JNIEnv,
     _class: JClass,
     url: JString,
@@ -234,7 +234,7 @@ pub extern "system" fn Java_com_soodoh_browse_engine_RustAdBlockNative_nativeChe
 
 /// Returns page-specific cosmetic filtering resources as compact JSON.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_soodoh_browse_engine_RustAdBlockNative_nativeUrlCosmeticResources(
+pub extern "system" fn Java_com_cohra_browser_engine_RustAdBlockNative_nativeUrlCosmeticResources(
     mut env: JNIEnv,
     _class: JClass,
     url: JString,
@@ -281,7 +281,7 @@ pub extern "system" fn Java_com_soodoh_browse_engine_RustAdBlockNative_nativeUrl
 
 /// Matches generic cosmetic CSS selectors for DOM classes and IDs discovered on a page.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_soodoh_browse_engine_RustAdBlockNative_nativeHiddenClassIdSelectors(
+pub extern "system" fn Java_com_cohra_browser_engine_RustAdBlockNative_nativeHiddenClassIdSelectors(
     mut env: JNIEnv,
     _class: JClass,
     classes_json: JString,

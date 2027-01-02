@@ -84,6 +84,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "cohra-adblock"
+version = "0.1.0"
+dependencies = [
+ "adblock",
+ "jni",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "combine"
 version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -462,16 +472,6 @@ name = "smallvec"
 version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
-
-[[package]]
-name = "soodoh-adblock"
-version = "0.1.0"
-dependencies = [
- "adblock",
- "jni",
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "stable_deref_trait"

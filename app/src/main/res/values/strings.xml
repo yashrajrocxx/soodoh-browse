@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Soodoh Browse</string>
+    <string name="app_name">Cohra</string>
     <string name="search_placeholder">Search or enter URL</string>
     <string name="search_hint_short">Search…</string>
     <string name="new_tab">New Tab</string>

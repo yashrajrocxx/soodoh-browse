@@ -1,11 +1,11 @@
 [package]
-name = "soodoh-adblock"
+name = "cohra-adblock"
 version = "0.1.0"
 edition = "2024"
 license = "MPL-2.0"
 
 [lib]
-name = "soodoh_adblock"
+name = "cohra_adblock"
 crate-type = ["cdylib"]
 
 [dependencies]

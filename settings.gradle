@@ -16,6 +16,6 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = 'soodoh-browse'
+rootProject.name = 'cohra-browser'
 include ':app'
 include ':baseline-profile'

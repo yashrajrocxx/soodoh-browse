@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# scripts/update-cefrium.sh — Upstream Cefrium Chromium engine bump helper for soodoh-browse.
+# scripts/update-cefrium.sh — Upstream Cefrium Chromium engine bump helper for cohra.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PROPS="$REPO_ROOT/gradle.properties"
 TOML="$REPO_ROOT/gradle/libs.versions.toml"
 
-CURRENT="$(grep '^cefriumVersion=' "$PROPS" | cut -d= -f2)"
+CURRENT="$(grep '^cefrium = "' "$TOML" | sed 's/^cefrium = "\(.*\)"/\1/')"
 echo "Current pinned Cefrium version: $CURRENT"
 
 if [ "${1:-check}" = "check" ]; then
@@ -22,6 +21,5 @@ fi
 
 TARGET="$1"
 echo "Updating Cefrium engine $CURRENT -> $TARGET ..."
-sed -i "s|^cefriumVersion=.*|cefriumVersion=$TARGET|" "$PROPS"
 sed -i "s|^cefrium = \".*\"|cefrium = \"$TARGET\"|" "$TOML"
 echo "Updated. Run JAVA_HOME=~/.local/jdk-25 ./gradlew :app:assembleRelease to verify."

@@ -1,0 +1,54 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="brand_bg" x1="120" y1="0" x2="900" y2="1024" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF6526" />
+      <stop offset="55%" stop-color="#FA500F" />
+      <stop offset="100%" stop-color="#D93D04" />
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="224" fill="url(#brand_bg)" />
+  <rect x="2" y="2" width="1020" height="1020" rx="222" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="4" />
+  <g shape-rendering="crispEdges">
+    <rect x="344" y="232" width="336" height="56" fill="#FFD8C4" />
+    <rect x="288" y="288" width="56" height="56" fill="#FFD8C4" />
+    <rect x="344" y="288" width="224" height="56" fill="#FFFFFF" />
+    <rect x="568" y="288" width="56" height="56" fill="#FAF7F0" />
+    <rect x="624" y="288" width="56" height="56" fill="#E8B59B" />
+    <rect x="680" y="288" width="56" height="56" fill="#BD3B08" />
+    <rect x="232" y="344" width="56" height="56" fill="#FFD8C4" />
+    <rect x="288" y="344" width="56" height="56" fill="#FFFFFF" />
+    <rect x="344" y="344" width="280" height="56" fill="#FAF7F0" />
+    <rect x="624" y="344" width="112" height="56" fill="#E8B59B" />
+    <rect x="736" y="344" width="56" height="56" fill="#BD3B08" />
+    <rect x="176" y="400" width="56" height="56" fill="#FFD8C4" />
+    <rect x="232" y="400" width="56" height="56" fill="#FFFFFF" />
+    <rect x="288" y="400" width="392" height="56" fill="#FAF7F0" />
+    <rect x="680" y="400" width="112" height="56" fill="#E8B59B" />
+    <rect x="792" y="400" width="56" height="56" fill="#BD3B08" />
+    <rect x="176" y="456" width="56" height="56" fill="#FFD8C4" />
+    <rect x="232" y="456" width="504" height="56" fill="#FAF7F0" />
+    <rect x="736" y="456" width="56" height="56" fill="#E8B59B" />
+    <rect x="792" y="456" width="56" height="56" fill="#BD3B08" />
+    <rect x="176" y="512" width="56" height="56" fill="#FFD8C4" />
+    <rect x="232" y="512" width="504" height="56" fill="#FAF7F0" />
+    <rect x="736" y="512" width="56" height="56" fill="#E8B59B" />
+    <rect x="792" y="512" width="56" height="56" fill="#BD3B08" />
+    <rect x="176" y="568" width="56" height="56" fill="#FFD8C4" />
+    <rect x="232" y="568" width="504" height="56" fill="#FAF7F0" />
+    <rect x="736" y="568" width="56" height="56" fill="#E8B59B" />
+    <rect x="792" y="568" width="56" height="56" fill="#BD3B08" />
+    <rect x="232" y="624" width="56" height="56" fill="#FFD8C4" />
+    <rect x="288" y="624" width="392" height="56" fill="#FAF7F0" />
+    <rect x="680" y="624" width="56" height="56" fill="#E8B59B" />
+    <rect x="736" y="624" width="56" height="56" fill="#BD3B08" />
+    <rect x="288" y="680" width="56" height="56" fill="#FFD8C4" />
+    <rect x="344" y="680" width="280" height="56" fill="#FAF7F0" />
+    <rect x="624" y="680" width="56" height="56" fill="#E8B59B" />
+    <rect x="680" y="680" width="56" height="56" fill="#BD3B08" />
+    <rect x="344" y="736" width="224" height="56" fill="#FFD8C4" />
+    <rect x="568" y="736" width="112" height="56" fill="#BD3B08" />
+    <rect x="400" y="400" width="56" height="56" fill="#1F0A02" />
+    <rect x="512" y="400" width="56" height="56" fill="#1F0A02" />
+    <rect x="456" y="467" width="56" height="49" fill="#FA500F" />
+  </g>
+</svg>

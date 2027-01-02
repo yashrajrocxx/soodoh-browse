@@ -6,6 +6,9 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
@@ -23,16 +26,17 @@
     <uses-feature android:name="android.hardware.nfc" android:required="false" />
 
     <application
-        android:name=".SoodohApplication"
+        android:name=".CohraApplication"
         android:allowBackup="false"
         android:appComponentFactory="com.cefrium.CefriumAppComponentFactory"
+        android:enableOnBackInvokedCallback="true"
         android:hardwareAccelerated="true"
-        android:icon="@mipmap/soodoh_launcher"
+        android:icon="@mipmap/cohra_launcher"
         android:label="@string/app_name"
         android:requestLegacyExternalStorage="true"
-        android:roundIcon="@mipmap/soodoh_launcher_round"
+        android:roundIcon="@mipmap/cohra_launcher_round"
         android:supportsRtl="true"
-        android:theme="@style/Theme.Soodoh"
+        android:theme="@style/Theme.Cohra"
         android:usesCleartextTraffic="true"
         tools:replace="android:appComponentFactory">
 
@@ -42,13 +46,188 @@
             android:exported="true"
             android:hardwareAccelerated="true"
             android:launchMode="singleTask"
-            android:windowSoftInputMode="adjustNothing">
+            android:windowSoftInputMode="adjustResize" />
+
+        <!-- Dynamic launcher icon aliases (switched via Appearance -> App icon) -->
+        <activity-alias
+            android:name="com.cohra.browser.LauncherDefault"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@mipmap/cohra_launcher"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/cohra_launcher_round"
+            android:targetActivity="com.cohra.browser.MainActivity">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
                 <category android:name="android.intent.category.APP_BROWSER" />
             </intent-filter>
-        </activity>
+        </activity-alias>
+
+        <activity-alias
+            android:name="com.cohra.browser.LauncherMinimal"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/cohra_launcher_minimal"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/cohra_launcher_minimal"
+            android:targetActivity="com.cohra.browser.MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.APP_BROWSER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name="com.cohra.browser.LauncherAlabaster"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/cohra_launcher_alabaster"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/cohra_launcher_alabaster"
+            android:targetActivity="com.cohra.browser.MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.APP_BROWSER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name="com.cohra.browser.LauncherAdaptive"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/cohra_launcher_adaptive"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/cohra_launcher_adaptive"
+            android:targetActivity="com.cohra.browser.MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.APP_BROWSER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name="com.cohra.browser.LauncherDotMatrix"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/cohra_launcher_dot_matrix"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/cohra_launcher_dot_matrix"
+            android:targetActivity="com.cohra.browser.MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.APP_BROWSER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name="com.cohra.browser.LauncherBlocks"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/cohra_launcher_blocks"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/cohra_launcher_blocks"
+            android:targetActivity="com.cohra.browser.MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.APP_BROWSER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name="com.cohra.browser.LauncherEmber"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/cohra_launcher_ember"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/cohra_launcher_ember"
+            android:targetActivity="com.cohra.browser.MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.APP_BROWSER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name="com.cohra.browser.LauncherBlueprint"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/cohra_launcher_blueprint"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/cohra_launcher_blueprint"
+            android:targetActivity="com.cohra.browser.MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.APP_BROWSER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name="com.cohra.browser.LauncherCyber"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/cohra_launcher_cyber"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/cohra_launcher_cyber"
+            android:targetActivity="com.cohra.browser.MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.APP_BROWSER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name="com.cohra.browser.LauncherMascotDark"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/cohra_launcher_mascot_dark"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/cohra_launcher_mascot_dark"
+            android:targetActivity="com.cohra.browser.MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.APP_BROWSER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name="com.cohra.browser.LauncherMascotBrand"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/cohra_launcher_mascot_brand"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/cohra_launcher_mascot_brand"
+            android:targetActivity="com.cohra.browser.MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.APP_BROWSER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name="com.cohra.browser.LauncherMascotLight"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/cohra_launcher_mascot_light"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/cohra_launcher_mascot_light"
+            android:targetActivity="com.cohra.browser.MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.APP_BROWSER" />
+            </intent-filter>
+        </activity-alias>
 
         <!-- Standalone link viewer and Android Custom Tabs Activity.
              Isolated empty taskAffinity prevents merging into MainActivity's Recents card,
@@ -66,7 +245,7 @@
             android:hardwareAccelerated="true"
             android:launchMode="standard"
             android:taskAffinity=""
-            android:theme="@style/Theme.Soodoh.CustomTab"
+            android:theme="@style/Theme.Cohra.CustomTab"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
@@ -78,9 +257,9 @@
         </activity>
 
         <!-- Custom Tabs Service advertising the customization categories implemented by
-             LinkViewerActivity so host apps recognize soodoh-browse as a Custom Tabs provider. -->
+             LinkViewerActivity so host apps recognize cohra as a Custom Tabs provider. -->
         <service
-            android:name=".customtabs.SoodohCustomTabsService"
+            android:name=".customtabs.CohraCustomTabsService"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.support.customtabs.action.CustomTabsService" />
@@ -96,11 +275,21 @@
             android:grantUriPermissions="true">
             <meta-data
                 android:name="android.support.FILE_PROVIDER_PATHS"
-                android:resource="@xml/soodoh_file_paths" />
+                android:resource="@xml/cohra_file_paths" />
         </provider>
 
         <receiver
             android:name=".engine.DownloadActionReceiver"
             android:exported="false" />
+
+        <service
+            android:name=".engine.CohraDownloadForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <service
+            android:name=".engine.CohraMediaPlaybackService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
     </application>
 </manifest>
